@@ -37,6 +37,8 @@
 #include <stdarg.h>
 #include <pthread.h>
 #include <mach/mach_time.h>
+#include "compat.h"
+#include "mfi_local.h"
 #include "carplay_pair.h"
 #include "baa_broker.h"
 #include "vendor/monocypher/monocypher.h"
@@ -74,11 +76,10 @@ int showcase_service_log_printf(const char *format, ...) {
     const char *end = rendered + length;
     while (cursor < end) {
         if (g_service_log_at_line_start) {
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
+            uint64_t now = sc_monotonic_nanos();
             fprintf(stdout, "[%lld.%06lld] ",
-                    (long long)now.tv_sec,
-                    (long long)(now.tv_nsec / 1000));
+                    (long long)(now / 1000000000ULL),
+                    (long long)((now % 1000000000ULL) / 1000ULL));
             g_service_log_at_line_start = false;
         }
         const char *newline = memchr(cursor, '\n', (size_t)(end - cursor));
@@ -141,6 +142,11 @@ static bool g_receiver_audio = false;
 /* Places CarPlay's dock on the right edge, for right-hand-drive cars and for
  * displays mounted to the driver's right. */
 static bool g_right_hand_drive = false;
+/* Empty means "pick automatically"; otherwise the interface CarPlay runs on,
+ * handed over by Showcase (bridge100 for its own hotspot, en0 for Wi-Fi). */
+static char g_forced_ifname[IFNAMSIZ] = {0};
+/* Ping the phone so it never dozes; see start_peer_keepalive. */
+static bool g_keep_peer_awake = false;
 
 static void parse_args(int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
@@ -171,6 +177,10 @@ static void parse_args(int argc, char *argv[]) {
             g_right_hand_drive = true;
         } else if (!strcmp(argv[i], "--audio") && i + 1 < argc) {
             g_receiver_audio = strcmp(argv[++i], "receiver") == 0;
+        } else if (!strcmp(argv[i], "--iface") && i + 1 < argc) {
+            snprintf(g_forced_ifname, sizeof(g_forced_ifname), "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--keep-peer-awake")) {
+            g_keep_peer_awake = true;
         } else if (!strcmp(argv[i], "--baa-broker")) {
             g_baa_broker_mode = true;
         }
@@ -325,13 +335,106 @@ static void save_pairing_registry(void) {
 
 /* ═══════════════════════════════════════════════════════════════
  * BAA Certificate (for auth-setup MFi-SAP response)
+ *
+ * iOS 8 has no DeviceIdentity.framework, so the MFi identity is read from
+ * disk: an Apple Accessories leaf certificate (PKCS#7 DER) and its
+ * unencrypted PKCS#8 P-256 private key. The signer produces the raw r||s
+ * pair the AirPlay and iAP2 MFi-SAP flows expect.
  * ═══════════════════════════════════════════════════════════════ */
+#define MFI_STORE_DIR   "/var/mobile/Library/Showcase/mfi"
+#define MFI_CERT_STORE  MFI_STORE_DIR "/certificate.p7b"
+#define MFI_KEY_STORE   MFI_STORE_DIR "/identity.pk8"
+#define MFI_CERT_BUNDLE "/Applications/Showcase.app/mfi/certificate.p7b"
+#define MFI_KEY_BUNDLE  "/Applications/Showcase.app/mfi/identity.pk8"
+
 static uint8_t   *g_baa_leaf_der = NULL;
 static int        g_baa_leaf_len = 0;
 static uint8_t   *g_baa_inter_der = NULL;
 static int        g_baa_inter_len = 0;
 static bool       g_baa_ready = false;
-static SecKeyRef  g_baa_broker_key = NULL;
+static mfi_local_t *g_baa_signer = NULL;
+
+static uint8_t *read_whole_file(const char *path, size_t *length) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    off_t size = lseek(fd, 0, SEEK_END);
+    if (size <= 0 || size > 65536) { close(fd); return NULL; }
+    lseek(fd, 0, SEEK_SET);
+    uint8_t *buffer = malloc((size_t)size);
+    if (!buffer) { close(fd); return NULL; }
+    size_t done = 0;
+    while (done < (size_t)size) {
+        ssize_t got = read(fd, buffer + done, (size_t)size - done);
+        if (got <= 0) { free(buffer); close(fd); return NULL; }
+        done += (size_t)got;
+    }
+    close(fd);
+    *length = (size_t)size;
+    return buffer;
+}
+
+/* Try the writable store first so the identity can be replaced without
+ * reinstalling the app, then the copy shipped inside the bundle. */
+static uint8_t *read_mfi_document(const char *store, const char *bundle,
+                                  size_t *length, const char **used) {
+    uint8_t *data = read_whole_file(store, length);
+    if (data) { if (used) *used = store; return data; }
+    data = read_whole_file(bundle, length);
+    if (data) { if (used) *used = bundle; return data; }
+    return NULL;
+}
+
+static bool load_local_mfi_identity(void) {
+    size_t certLen = 0, keyLen = 0;
+    const char *certPath = NULL, *keyPath = NULL;
+    uint8_t *cert = read_mfi_document(MFI_CERT_STORE, MFI_CERT_BUNDLE,
+                                      &certLen, &certPath);
+    uint8_t *key = read_mfi_document(MFI_KEY_STORE, MFI_KEY_BUNDLE,
+                                     &keyLen, &keyPath);
+    if (!cert || !key) {
+        printf("[BAA] No local MFi identity (cert=%s key=%s)\n",
+               cert ? "ok" : "missing", key ? "ok" : "missing");
+        free(cert);
+        free(key);
+        return false;
+    }
+
+    char why[256] = {0};
+    mfi_local_t *signer = mfi_local_load(cert, certLen, key, keyLen,
+                                         why, sizeof(why));
+    memset(key, 0, keyLen);
+    free(key);
+    if (!signer) {
+        printf("[BAA] Local MFi identity rejected: %s\n", why);
+        free(cert);
+        return false;
+    }
+
+    g_baa_signer = signer;
+    g_baa_leaf_der = cert;          /* PKCS#7 DER, sent to the phone verbatim */
+    g_baa_leaf_len = (int)certLen;
+    g_baa_inter_der = NULL;         /* the offline identity carries no chain */
+    g_baa_inter_len = 0;
+    g_baa_ready = true;
+    printf("[BAA] Local MFi identity loaded: cert=%s (%zu bytes) key=%s\n",
+           certPath, certLen, keyPath);
+    return true;
+}
+
+/* Sign `length` bytes with the local P-256 key. Returns a malloc'd r||s
+ * signature (64 bytes) or NULL. */
+static uint8_t *baa_sign(const uint8_t *message, size_t length, int *outLen) {
+    if (!g_baa_signer || !message || length == 0) return NULL;
+    uint8_t signature[MFI_LOCAL_SIGNATURE_BYTES];
+    int produced = mfi_local_sign(g_baa_signer, message, length,
+                                  signature, sizeof(signature));
+    if (produced <= 0) return NULL;
+    uint8_t *copy = malloc((size_t)produced);
+    if (!copy) return NULL;
+    memcpy(copy, signature, (size_t)produced);
+    if (outLen) *outLen = produced;
+    return copy;
+}
 
 static void load_baa_from_broker(void) {
     printf("[BAA] Loading preheated certificate from Showcase...\n");
@@ -348,77 +451,6 @@ static void load_baa_from_broker(void) {
     } else {
         printf("[BAA] Could not retrieve preheated certificate (rc=%d)\n", rc);
     }
-}
-
-static bool issue_baa_for_broker(void) {
-    printf("[BAA] Preheating DeviceIdentity certificate before hotspot...\n");
-    void *framework = dlopen(
-        "/System/Library/PrivateFrameworks/DeviceIdentity.framework/DeviceIdentity",
-        RTLD_NOW);
-    if (!framework) {
-        framework = dlopen(
-            "/System/Library/PrivateFrameworks/MobileActivation.framework/MobileActivation",
-            RTLD_NOW);
-    }
-    if (!framework) {
-        printf("[BAA] Cannot load DeviceIdentity framework\n");
-        return false;
-    }
-
-    typedef void (^DIBlock)(id, id, id);
-    typedef void (*DIFunc)(id, id, DIBlock);
-    DIFunc issue = (DIFunc)dlsym(
-        framework, "DeviceIdentityIssueClientCertificateWithCompletion");
-    if (!issue) {
-        printf("[BAA] DeviceIdentity issuance function unavailable\n");
-        return false;
-    }
-
-    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-    issue(nil, [NSDictionary dictionary], ^(id key, id certificates, id error) {
-        if (error) {
-            NSLog(@"[BAA] Preheat error: %@", error);
-            dispatch_semaphore_signal(semaphore);
-            return;
-        }
-        NSArray *chain = (NSArray *)certificates;
-        if (!key || [chain count] < 2) {
-            printf("[BAA] Preheat returned an incomplete certificate chain\n");
-            dispatch_semaphore_signal(semaphore);
-            return;
-        }
-
-        g_baa_broker_key = (SecKeyRef)CFRetain((__bridge CFTypeRef)key);
-        CFDataRef leaf = SecCertificateCopyData(
-            (__bridge SecCertificateRef)chain[0]);
-        CFDataRef intermediate = SecCertificateCopyData(
-            (__bridge SecCertificateRef)chain[1]);
-        g_baa_leaf_len = (int)CFDataGetLength(leaf);
-        g_baa_inter_len = (int)CFDataGetLength(intermediate);
-        g_baa_leaf_der = malloc(g_baa_leaf_len);
-        g_baa_inter_der = malloc(g_baa_inter_len);
-        if (g_baa_leaf_der && g_baa_inter_der) {
-            memcpy(g_baa_leaf_der, CFDataGetBytePtr(leaf), g_baa_leaf_len);
-            memcpy(g_baa_inter_der, CFDataGetBytePtr(intermediate),
-                   g_baa_inter_len);
-            g_baa_ready = true;
-        }
-        CFRelease(leaf);
-        CFRelease(intermediate);
-        dispatch_semaphore_signal(semaphore);
-    });
-
-    if (dispatch_semaphore_wait(
-            semaphore,
-            dispatch_time(DISPATCH_TIME_NOW, 45LL * NSEC_PER_SEC)) != 0) {
-        printf("[BAA] Preheat timed out\n");
-        return false;
-    }
-    if (g_baa_ready) {
-        printf("[BAA] Preheated: leaf=%d intermediate=%d\n",
-               g_baa_leaf_len, g_baa_inter_len);
-    }
-    return g_baa_ready && g_baa_broker_key;
 }
 
 static void baa_broker_handle_client(int client) {
@@ -441,7 +473,7 @@ static void baa_broker_handle_client(int client) {
     uint8_t status = BAA_STATUS_BAD_REQUEST;
     uint8_t *response = NULL;
     uint32_t responseLength = 0;
-    if (!g_baa_ready || !g_baa_broker_key) {
+    if (!g_baa_ready || !g_baa_signer) {
         status = BAA_STATUS_NOT_READY;
     } else if (opcode == BAA_OP_GET_CERTS && requestLength == 0) {
         responseLength = 8U + (uint32_t)g_baa_leaf_len +
@@ -451,32 +483,23 @@ static void baa_broker_handle_client(int client) {
             baa_write_le32(response, (uint32_t)g_baa_leaf_len);
             baa_write_le32(response + 4, (uint32_t)g_baa_inter_len);
             memcpy(response + 8, g_baa_leaf_der, g_baa_leaf_len);
-            memcpy(response + 8 + g_baa_leaf_len,
-                   g_baa_inter_der, g_baa_inter_len);
+            if (g_baa_inter_len > 0)
+                memcpy(response + 8 + g_baa_leaf_len,
+                       g_baa_inter_der, g_baa_inter_len);
             status = BAA_STATUS_OK;
         }
     } else if (opcode == BAA_OP_SIGN &&
                requestLength > 0 && requestLength <= 4096) {
-        NSData *message = [NSData dataWithBytes:request length:requestLength];
-        CFErrorRef error = NULL;
-        CFDataRef signature = SecKeyCreateSignature(
-            g_baa_broker_key,
-            kSecKeyAlgorithmECDSASignatureMessageX962SHA256,
-            (__bridge CFDataRef)message, &error);
-        if (signature) {
-            responseLength = (uint32_t)CFDataGetLength(signature);
-            response = malloc(responseLength);
-            if (response) {
-                memcpy(response, CFDataGetBytePtr(signature), responseLength);
-                status = BAA_STATUS_OK;
-            }
-            CFRelease(signature);
+        int produced = 0;
+        response = baa_sign(request, requestLength, &produced);
+        if (response && produced > 0) {
+            responseLength = (uint32_t)produced;
+            status = BAA_STATUS_OK;
         } else {
+            free(response);
+            response = NULL;
             status = BAA_STATUS_SIGN_FAILED;
-            if (error) {
-                NSLog(@"[BAA] Broker sign failed: %@", error);
-                CFRelease(error);
-            }
+            printf("[BAA] Broker sign failed\n");
         }
     }
     free(request);
@@ -488,25 +511,18 @@ static void baa_broker_handle_client(int client) {
     free(response);
 }
 
-/* The key lives behind a token daemon connection that iOS drops when it sits
- * idle, after which signing fails. Signing every 30 s keeps it open; a broker
- * that can no longer sign exits so Showcase starts a fresh one. */
+/* The identity is a local file, so there is no token daemon that can drop the
+ * key. Sign a probe anyway: it catches a corrupted key before a live session
+ * needs it, and a broker that cannot sign exits so Showcase restarts one. */
 static bool baa_broker_key_usable(void) {
     static const uint8_t probe[] = "Showcase BAA keepalive";
-    CFErrorRef error = NULL;
-    CFDataRef signature = SecKeyCreateSignature(
-        g_baa_broker_key, kSecKeyAlgorithmECDSASignatureMessageX962SHA256,
-        (__bridge CFDataRef)[NSData dataWithBytes:probe length:sizeof(probe) - 1], &error);
-    if (signature) CFRelease(signature);
-    if (error) {
-        NSLog(@"[BAA] Broker keepalive failed: %@", error);
-        CFRelease(error);
-    }
-    return signature != NULL;
+    uint8_t signature[MFI_LOCAL_SIGNATURE_BYTES];
+    return mfi_local_sign(g_baa_signer, probe, 32, signature,
+                          sizeof(signature)) > 0;
 }
 
 static int run_baa_broker(void) {
-    if (!issue_baa_for_broker()) return 1;
+    if (!load_local_mfi_identity()) return 1;
 
     unlink(BAA_BROKER_PATH);
     int server = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1583,16 +1599,18 @@ static void handle_auth_setup(int sock, const HTTPReq *r) {
     CC_SHA1_Update(&sha, sharedSecret, 32);
     CC_SHA1_Final(aesIV, &sha);
 
-    /* Sign SHA1(ourPK || peerPK) with BAA private key (ECDSA-SHA256) */
+    /* MFi-SAP signs SHA-256(ourPK || peerPK) with the P-256 identity key.
+     * The digest is computed here because the local signer takes a ready
+     * digest (it maps straight onto mbedTLS's ecdsa_sign); passing the raw
+     * 64-byte concatenation would sign the wrong value. */
     @autoreleasepool {
-        /* Build the data to sign: SHA1(ourPK || peerPK) = 20 bytes
-         * But we'll sign the raw concatenation with ECDSA-SHA256 instead of
-         * doing SHA1-then-RSA like MFi does. The iPhone needs to accept this. */
-        uint8_t digestData[64];  /* ourPK || peerPK */
-        memcpy(digestData, ourPK, 32);
-        memcpy(digestData + 32, peerPK, 32);
+        uint8_t transcript[64];  /* ourPK || peerPK */
+        memcpy(transcript, ourPK, 32);
+        memcpy(transcript + 32, peerPK, 32);
 
-        /* Sign with ECDSA-SHA256 (BAA key's native algorithm) */
+        uint8_t digestData[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(transcript, sizeof(transcript), digestData);
+
         uint8_t *sigBytesOwned = NULL;
         int sigLength = 0;
         int signRC = baa_broker_sign(digestData, sizeof(digestData),
@@ -1632,12 +1650,14 @@ static void handle_auth_setup(int sock, const HTTPReq *r) {
          * For certs <= 255 bytes, use 0x91 + 1-byte LE length instead.
          * For certs <= 32 bytes, use 0x70+len inline (unlikely for certs).
          */
-        size_t opackHdrLen;
+        size_t opackHdrLen = 0;
         uint8_t opackHdr[16];
         opackHdr[0] = 0xE1;             /* dict, 1 entry */
         opackHdr[1] = 0x44;             /* string len=4 */
         opackHdr[2] = 'b'; opackHdr[3] = 'a'; opackHdr[4] = 'I'; opackHdr[5] = 'C';
-        if (g_baa_inter_len <= 0x20) {
+        if (g_baa_inter_len <= 0) {
+            opackHdrLen = 0;            /* no chain: omit the field entirely */
+        } else if (g_baa_inter_len <= 0x20) {
             opackHdr[6] = 0x70 + (uint8_t)g_baa_inter_len;
             opackHdrLen = 7;
         } else if (g_baa_inter_len <= 0xFF) {
@@ -1658,9 +1678,14 @@ static void handle_auth_setup(int sock, const HTTPReq *r) {
             opackHdrLen = 11;
         }
         size_t opackBlobLen = opackHdrLen + g_baa_inter_len;
-        uint8_t *opackBlob = malloc(opackBlobLen);
-        memcpy(opackBlob, opackHdr, opackHdrLen);
-        memcpy(opackBlob + opackHdrLen, g_baa_inter_der, g_baa_inter_len);
+        uint8_t *opackBlob = NULL;
+        if (opackBlobLen > 0) {
+            opackBlob = malloc(opackBlobLen);
+            memcpy(opackBlob, opackHdr, opackHdrLen);
+            if (g_baa_inter_len > 0)
+                memcpy(opackBlob + opackHdrLen, g_baa_inter_der,
+                       g_baa_inter_len);
+        }
 
         printf("[AP] auth-setup: OPACK baIC blob: %zu bytes (hdr=%zu + inter=%d)\n",
                opackBlobLen, opackHdrLen, g_baa_inter_len);
@@ -1673,10 +1698,15 @@ static void handle_auth_setup(int sock, const HTTPReq *r) {
          *   leaf_der[leaf_len]         ← ONLY leaf, not leaf+intermediate
          *   enc_sig_len_be[4]
          *   enc_sig[enc_sig_len]
-         *   baIC_len_be[4]             ← OPACK blob length
+         *   baIC_len_be[4]             ← OPACK blob length (only with a chain)
          *   OPACK({"baIC": inter})[baIC_len]
+         *
+         * A standalone MFi identity has no intermediate, and an empty chain
+         * element makes the phone drop the connection, so the trailing field
+         * is omitted when there is nothing to put in it.
          */
-        size_t respLen = 32 + 4 + g_baa_leaf_len + 4 + encLen + 4 + opackBlobLen;
+        size_t respLen = 32 + 4 + g_baa_leaf_len + 4 + encLen;
+        if (opackBlobLen > 0) respLen += 4 + opackBlobLen;
         uint8_t *resp = malloc(respLen);
         uint8_t *p = resp;
 
@@ -1699,14 +1729,16 @@ static void handle_auth_setup(int sock, const HTTPReq *r) {
         p += 4;
         memcpy(p, encSig, encLen); p += encLen;
 
-        /* 4) OPACK {"baIC": intermediate_der} */
-        uint32_t opackBlobLen32 = (uint32_t)opackBlobLen;
-        p[0] = (opackBlobLen32 >> 24) & 0xFF;
-        p[1] = (opackBlobLen32 >> 16) & 0xFF;
-        p[2] = (opackBlobLen32 >> 8)  & 0xFF;
-        p[3] =  opackBlobLen32        & 0xFF;
-        p += 4;
-        memcpy(p, opackBlob, opackBlobLen); p += opackBlobLen;
+        /* 4) OPACK {"baIC": intermediate_der}, only when a chain exists */
+        if (opackBlobLen > 0) {
+            uint32_t opackBlobLen32 = (uint32_t)opackBlobLen;
+            p[0] = (opackBlobLen32 >> 24) & 0xFF;
+            p[1] = (opackBlobLen32 >> 16) & 0xFF;
+            p[2] = (opackBlobLen32 >> 8)  & 0xFF;
+            p[3] =  opackBlobLen32        & 0xFF;
+            p += 4;
+            memcpy(p, opackBlob, opackBlobLen); p += opackBlobLen;
+        }
 
         printf("[AP] auth-setup M2 response: %zu bytes "
                "(pk=32 + leaf=%d + sig=%zu + opack=%zu)\n",
@@ -2860,9 +2892,7 @@ static volatile uint32_t g_screen_latency_ms = 75;
 static volatile uint32_t g_screen_respect_timestamps = 0;
 
 static uint64_t monotonic_nanos_now(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * NSEC_PER_SEC + (uint64_t)now.tv_nsec;
+    return sc_monotonic_nanos();
 }
 
 /* Presentation contract:
@@ -3013,7 +3043,12 @@ typedef struct {
     uint8_t key[32];
     bool keyValid;
     volatile int32_t running;
-    volatile uint64_t generation;
+    /* Bumped with __sync_add_and_fetch. On armv7 that is ldrexd/strexd, which
+     * faults (SIGBUS, EXC_ARM_DA_ALIGN) unless the address is 8-byte aligned,
+     * and the 32-bit ABI only aligns uint64_t to 4 inside a struct. Without
+     * this, every other g_audio_streams entry is misaligned and the first
+     * TEARDOWN of stream 101 or 103 kills carplay_services mid-session. */
+    volatile uint64_t generation __attribute__((aligned(8)));
     bool haveSequence;
     uint16_t lastSequence;
     uint64_t packetCount;
@@ -3560,9 +3595,10 @@ static void send_take_main_screen_command(const char *reason) {
 #define HID_HEALTHY_BURST_MAX_PENDING 12
 #define HID_SEND_STALL_NANOS (50ULL * NSEC_PER_MSEC)
 static volatile int32_t g_hid_pending_moves = 0;
-static volatile int64_t g_hid_dropped_moves = 0;
-static volatile uint64_t g_hid_oldest_pending_nanos = 0;
-static volatile uint64_t g_hid_slow_send_count = 0;
+/* 64-bit atomics need 8-byte alignment on armv7; see carplay_audio_stream_t. */
+static volatile int64_t g_hid_dropped_moves __attribute__((aligned(8))) = 0;
+static volatile uint64_t g_hid_oldest_pending_nanos __attribute__((aligned(8))) = 0;
+static volatile uint64_t g_hid_slow_send_count __attribute__((aligned(8))) = 0;
 
 static void send_hid_report(const uint8_t *report, size_t reportLen) {
     if (g_event_client_fd < 0 || !g_event_enc.active) return;
@@ -4173,10 +4209,8 @@ static void *screen_thread_func(void *arg) {
                         dispatch_get_global_queue(
                             DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0));
                 });
-                struct timespec statsNow;
-                clock_gettime(CLOCK_MONOTONIC, &statsNow);
-                double statsSeconds = (double)statsNow.tv_sec +
-                    (double)statsNow.tv_nsec / 1000000000.0;
+                double statsSeconds =
+                    (double)sc_monotonic_nanos() / 1000000000.0;
                 if (statsSeconds - lastStatsLogSeconds >= 15.0 &&
                     bodySize > 0 && bodySize < 4u * 1024u * 1024u) {
                     lastStatsLogSeconds = statsSeconds;
@@ -5373,6 +5407,88 @@ static void handle_client(int c) {
     }
 }
 
+/* iOS 8 receivers only (Showcase passes --keep-peer-awake). When nothing
+ * plays, the phone dozes and asks the AP to hold its frames. The iPad mini's
+ * softAP firmware holds them as "suppressed" and never releases them: the
+ * link goes silent about 15 s after music is paused, and the stuck state
+ * survives every AP rebuild until a reboot. An ICMP echo every 50 ms makes
+ * the phone answer, so it never enters power save. The reply count doubles
+ * as a link monitor in the log. */
+#define PEER_KEEPALIVE_INTERVAL_MS 50
+
+static uint16_t icmp_checksum(const void *data, size_t length) {
+    const uint8_t *bytes = data;
+    uint32_t sum = 0;
+    for (size_t i = 0; i + 1 < length; i += 2)
+        sum += (uint32_t)(bytes[i] | (bytes[i + 1] << 8));
+    if (length & 1) sum += bytes[length - 1];
+    sum = (sum >> 16) + (sum & 0xffff);
+    sum += sum >> 16;
+    return (uint16_t)~sum;
+}
+
+static void start_peer_keepalive(const struct sockaddr *peer) {
+    static int32_t started = 0;
+    if (!g_keep_peer_awake || !peer) return;
+
+    struct in_addr target = {0};
+    if (peer->sa_family == AF_INET) {
+        target = ((const struct sockaddr_in *)peer)->sin_addr;
+    } else if (peer->sa_family == AF_INET6) {
+        const struct in6_addr *v6 = &((const struct sockaddr_in6 *)peer)->sin6_addr;
+        if (!IN6_IS_ADDR_V4MAPPED(v6)) return;
+        memcpy(&target, &v6->s6_addr[12], 4);
+    } else {
+        return;
+    }
+    if (!__sync_bool_compare_and_swap(&started, 0, 1)) return;
+
+    int fd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if (fd < 0) {
+        printf("[PEER-AWAKE] raw socket failed: %s\n", strerror(errno));
+        return;
+    }
+    char text[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &target, text, sizeof(text));
+    printf("[PEER-AWAKE] pinging %s every %d ms so it stays out of power save\n",
+           text, PEER_KEEPALIVE_INTERVAL_MS);
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        struct sockaddr_in to = { .sin_len = sizeof(to), .sin_family = AF_INET,
+                                  .sin_addr = target };
+        uint16_t identifier = (uint16_t)getpid();
+        uint64_t sent = 0, replies = 0, repliesAtReport = 0;
+        uint64_t lastReport = monotonic_nanos_now();
+        for (uint16_t sequence = 0;; sequence++) {
+            uint8_t echo[8] = { 8, 0, 0, 0 };   /* type 8 = echo request */
+            echo[4] = (uint8_t)(identifier >> 8); echo[5] = (uint8_t)identifier;
+            echo[6] = (uint8_t)(sequence >> 8);   echo[7] = (uint8_t)sequence;
+            uint16_t sum = icmp_checksum(echo, sizeof(echo));
+            memcpy(echo + 2, &sum, 2);
+            if (sendto(fd, echo, sizeof(echo), 0,
+                       (struct sockaddr *)&to, sizeof(to)) > 0) sent++;
+
+            uint8_t reply[256];
+            ssize_t got;
+            while ((got = recv(fd, reply, sizeof(reply), MSG_DONTWAIT)) > 0) {
+                size_t headerLength = (size_t)(reply[0] & 0x0f) * 4;
+                if ((size_t)got > headerLength && reply[headerLength] == 0)
+                    replies++;              /* type 0 = echo reply */
+            }
+
+            uint64_t now = monotonic_nanos_now();
+            if (now - lastReport >= 30ULL * NSEC_PER_SEC) {
+                printf("[PEER-AWAKE] sent=%llu replies=%llu (+%llu in 30 s)\n",
+                       (unsigned long long)sent, (unsigned long long)replies,
+                       (unsigned long long)(replies - repliesAtReport));
+                repliesAtReport = replies;
+                lastReport = now;
+            }
+            usleep(PEER_KEEPALIVE_INTERVAL_MS * 1000);
+        }
+    });
+}
+
 static bool start_airplay_server(uint16_t port) {
     int sock = socket(AF_INET6, SOCK_STREAM, 0);
     if (sock < 0) { perror("[AP] socket"); return false; }
@@ -5409,6 +5525,7 @@ static bool start_airplay_server(uint16_t port) {
                    host, serv, addr_family_name(ca.ss_family));
             fflush(stdout);
             app_send_status(STATUS_IPHONE_CONNECTED);
+            start_peer_keepalive((struct sockaddr *)&ca);
 
             /* Handle each connection in its own dispatch queue */
             dispatch_async(dispatch_get_global_queue(0, 0), ^{
@@ -5979,13 +6096,68 @@ static bool mdns_put_a(uint8_t *buf, size_t cap, size_t *off,
     return mdns_put_bytes(buf, cap, off, &addr_be, 4);
 }
 
+/* The interface DNS-SD and the hand-built mDNS announcements use. Showcase
+ * normally owns bridge100 (Personal Hotspot). When the hotspot is not the
+ * transport — an existing Wi-Fi network carries CarPlay — bridge100 exists
+ * but is dead, so fall back to the primary Wi-Fi interface. */
+static char     g_mdns_ifname[IFNAMSIZ] = "bridge100";
+static uint32_t g_mdns_ifindex = 0;
+
+static bool interface_has_ipv4(const char *name) {
+    struct ifaddrs *ifas = NULL;
+    bool found = false;
+    if (getifaddrs(&ifas) != 0) return false;
+    for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+        if (strcmp(ifa->ifa_name, name) != 0) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET) continue;
+        found = true;
+        break;
+    }
+    freeifaddrs(ifas);
+    return found;
+}
+
+/* Prefer the hotspot bridge, then the Wi-Fi interfaces. The chosen interface
+ * must have an IPv4 address: advertising on a bridge with no lease gives the
+ * sender an unreachable address. */
+static void mdns_choose_interface(void) {
+    static const char *candidates[] = { "bridge100", "ap1", "en0", "en1" };
+    g_mdns_ifindex = 0;
+    snprintf(g_mdns_ifname, sizeof(g_mdns_ifname), "%s", "bridge100");
+    if (g_forced_ifname[0]) {
+        unsigned int index = if_nametoindex(g_forced_ifname);
+        if (index != 0 && interface_has_ipv4(g_forced_ifname)) {
+            snprintf(g_mdns_ifname, sizeof(g_mdns_ifname), "%s",
+                     g_forced_ifname);
+            g_mdns_ifindex = index;
+            printf("[MDNS] transport interface %s (if=%u, requested)\n",
+                   g_mdns_ifname, g_mdns_ifindex);
+            return;
+        }
+        printf("[MDNS] WARN: requested interface %s has no IPv4; "
+               "falling back to autodetect\n", g_forced_ifname);
+    }
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        unsigned int index = if_nametoindex(candidates[i]);
+        if (index == 0 || !interface_has_ipv4(candidates[i])) continue;
+        snprintf(g_mdns_ifname, sizeof(g_mdns_ifname), "%s", candidates[i]);
+        g_mdns_ifindex = index;
+        printf("[MDNS] transport interface %s (if=%u)\n",
+               g_mdns_ifname, g_mdns_ifindex);
+        return;
+    }
+    printf("[MDNS] WARN: no IPv4 interface for the hotspot or Wi-Fi; "
+           "registering DNS-SD on all eligible interfaces\n");
+}
+
 static uint32_t bridge100_ipv4_addr(void) {
     struct ifaddrs *ifas = NULL;
-    uint32_t out = inet_addr("172.20.10.1");
+    uint32_t out = 0;
     if (getifaddrs(&ifas) == 0) {
         for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
             if (!ifa->ifa_name || !ifa->ifa_addr) continue;
-            if (strcmp(ifa->ifa_name, "bridge100") != 0) continue;
+            if (strcmp(ifa->ifa_name, g_mdns_ifname) != 0) continue;
             if (ifa->ifa_addr->sa_family != AF_INET) continue;
             struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
             out = sin->sin_addr.s_addr;
@@ -5993,6 +6165,10 @@ static uint32_t bridge100_ipv4_addr(void) {
         }
         freeifaddrs(ifas);
     }
+    /* Without an address the A record would be 0.0.0.0, which is worse than
+     * the hotspot default that older senders tolerated. */
+    if (out == 0 && strcmp(g_mdns_ifname, "bridge100") == 0)
+        out = inet_addr("172.20.10.1");
     return out;
 }
 
@@ -6207,13 +6383,8 @@ int main(int argc, char *argv[]) {
      * briefly remove and recreate the bridge during the Bluetooth-to-Wi-Fi
      * transition; DNS-SD interface 0 safely advertises on eligible
      * interfaces instead of killing the receiver during that race. */
-    unsigned int br = if_nametoindex("bridge100");
-    if (br == 0) {
-        printf("[SVC] WARN: bridge100 is transiently unavailable; "
-               "registering DNS-SD on all eligible interfaces\n");
-    } else {
-        printf("[SVC] bridge100 ifIndex = %u\n", br);
-    }
+    mdns_choose_interface();
+    unsigned int br = g_mdns_ifindex;
 
     /* Start AirPlay HTTP/RTSP server on port 7000 */
     if (!start_airplay_server(AIRPLAY_PORT)) {
@@ -6290,7 +6461,8 @@ int main(int argc, char *argv[]) {
      * Browse fires immediately with cached results, but ctrl_connect_thread
      * re-resolves with kDNSServiceFlagsForceMulticast on each round,
      * so stale ports get refreshed automatically. */
-    printf("[MDNS] Browsing for _carplay-ctrl._tcp on bridge100 (if=%u)...\n", br);
+    printf("[MDNS] Browsing for _carplay-ctrl._tcp on %s (if=%u)...\n",
+           g_mdns_ifname, br);
     DNSServiceRef browseRef = NULL;
     err = DNSServiceBrowse(&browseRef, 0, br,
                            "_carplay-ctrl._tcp", NULL,

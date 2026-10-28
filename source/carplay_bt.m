@@ -544,9 +544,11 @@ static void send_control_msg(uint16_t msg_id, uint8_t *params, int params_len) {
 static void send_auth_cert(void) {
     if(!baa_ready) return;
     PB pb; pb_init(&pb,2048);
+    /* One param only: param 0 is the MFi certificate blob, sent verbatim.
+     * The phone rejects the message outright (0xAA04 AuthFailed) when the
+     * certificate is followed by extra params, so do not add a count or an
+     * intermediate — a standalone identity has neither. */
     pb_blob(&pb,0x0000,baa_leaf_der,baa_leaf_len);
-    pb_u8(&pb,0x0001,1);
-    pb_blob(&pb,0x0002,baa_inter_der,baa_inter_len);
     send_control_msg(0xAA01,pb.buf,pb.off); pb_free(&pb);
 }
 

@@ -182,7 +182,9 @@ static inline int baa_broker_get_certs(uint8_t **leaf, int *leafLength,
 
     uint32_t leafLen = baa_read_le32(response);
     uint32_t interLen = baa_read_le32(response + 4);
-    if (leafLen == 0 || interLen == 0 ||
+    /* interLen may be 0: a standalone MFi identity has no intermediate to
+     * hand over, and the phone builds the chain from its own trust store. */
+    if (leafLen == 0 ||
         leafLen > BAA_BROKER_MAX_PAYLOAD ||
         interLen > BAA_BROKER_MAX_PAYLOAD ||
         8U + leafLen + interLen != responseLength) {
@@ -191,15 +193,15 @@ static inline int baa_broker_get_certs(uint8_t **leaf, int *leafLength,
     }
 
     uint8_t *leafCopy = (uint8_t *)malloc(leafLen);
-    uint8_t *interCopy = (uint8_t *)malloc(interLen);
-    if (!leafCopy || !interCopy) {
+    uint8_t *interCopy = interLen ? (uint8_t *)malloc(interLen) : NULL;
+    if (!leafCopy || (interLen && !interCopy)) {
         free(leafCopy);
         free(interCopy);
         free(response);
         return -1;
     }
     memcpy(leafCopy, response + 8, leafLen);
-    memcpy(interCopy, response + 8 + leafLen, interLen);
+    if (interLen) memcpy(interCopy, response + 8 + leafLen, interLen);
     free(response);
 
     *leaf = leafCopy;

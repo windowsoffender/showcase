@@ -18,6 +18,8 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Security/Security.h>
+#include "compat.h"
+#include "hotspot_ios8.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -155,9 +157,7 @@ static NSString *L(NSString *english) {
 static FILE *g_logfile = NULL;
 
 static uint64_t monotonic_nanos_now(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * NSEC_PER_SEC + (uint64_t)now.tv_nsec;
+    return sc_monotonic_nanos();
 }
 
 static void ip_log(const char *fmt, ...) {
@@ -185,6 +185,17 @@ static void ip_log_open(void) {
     if (g_logfile) {
         fprintf(g_logfile, "\n══════════════ Showcase launch ══════════════\n");
         fflush(g_logfile);
+    }
+}
+
+/* openURL:options:completionHandler: is iOS 10+; iOS 8 only has openURL:. */
+static void sc_open_url(NSURL *url) {
+    if (!url) return;
+    UIApplication *app = [UIApplication sharedApplication];
+    if ([app respondsToSelector:@selector(openURL:options:completionHandler:)]) {
+        [app openURL:url options:@{} completionHandler:nil];
+    } else {
+        [app openURL:url];
     }
 }
 
@@ -244,6 +255,7 @@ static void ip_log_open(void) {
 #define SVC_HELPER_NAME   "carplay_services"
 #endif
 #define AP_INTERFACE      "bridge100"
+#define AP_INTERFACE_IOS8 "ap1"
 #define PHONE_CANVAS_W    1024.0
 #define PHONE_CANVAS_H    768.0
 #define BTSTACK_PREFS_DIR "/var/mobile/Library/Preferences"
@@ -1277,10 +1289,21 @@ static NSString *showcase_hold_other_wifi(void) {
     return ssid;
 }
 
+static BOOL showcase_is_ios8(void);
+
 static void showcase_release_other_wifi(const char *reason) {
     NSString *ssid = [[NSUserDefaults standardUserDefaults]
         stringForKey:HELD_WIFI_NETWORK_KEY];
     if (!ssid.length) return;
+    /* On iOS 8 the hotspot is a softAP this process brought up on the radio.
+     * Re-enabling the joined network would make the station re-associate and
+     * tear the AP (and the CarPlay link) down, so keep it paused until an
+     * explicit stop. */
+    if (showcase_is_ios8() && ios8_ap_is_up()) {
+        ip_log("[RADIO] keeping '%s' paused while the AP is up (%s)",
+               ssid.UTF8String, reason);
+        return;
+    }
     void *manager = showcase_wifi_manager();
     CFArrayRef (*copyNetworks)(void *) =
         showcase_mobilewifi_symbol("WiFiManagerClientCopyNetworks");
@@ -1422,7 +1445,33 @@ static id showcase_mis_manager(void) {
     return manager;
 }
 
+/* iOS 8 has no misd hotspot and no bridge100; Showcase brings the AP up
+ * itself through the driver's virtual-interface ioctls (hotspot_ios8.c). */
+static BOOL en0_has_ipv4(void) {
+    struct ifaddrs *ifa = NULL, *cur;
+    if (getifaddrs(&ifa) != 0) return NO;
+    BOOL found = NO;
+    for (cur = ifa; cur != NULL; cur = cur->ifa_next) {
+        if (!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET) continue;
+        if (cur->ifa_name && strcmp(cur->ifa_name, "en0") == 0) { found = YES; break; }
+    }
+    freeifaddrs(ifa);
+    return found;
+}
+
+static BOOL showcase_is_ios8(void) {
+    static int major = -1;
+    if (major < 0)
+        major = (int)[[NSProcessInfo processInfo] operatingSystemVersion].majorVersion;
+    return major > 0 && major <= 8;
+}
+
+static const char *showcase_ap_name(void) {
+    return showcase_is_ios8() ? AP_INTERFACE_IOS8 : AP_INTERFACE;
+}
+
 static int showcase_hotspot_state(void) {
+    if (showcase_is_ios8()) return ios8_ap_is_up() ? MIS_STATE_ON : MIS_STATE_OFF;
     id manager = showcase_mis_manager();
     if (!manager) return -1;
     int state = -1, reason = -1;
@@ -1432,6 +1481,21 @@ static int showcase_hotspot_state(void) {
 }
 
 static BOOL showcase_set_hotspot(BOOL on) {
+    if (showcase_is_ios8()) {
+        if (!on) { ios8_ap_stop(); return YES; }
+        NSString *ssid = [[NSUserDefaults standardUserDefaults] stringForKey:@"apSSID"];
+        NSString *pass = [[NSUserDefaults standardUserDefaults] stringForKey:@"apPassword"];
+        if (ssid.length == 0) ssid = @"Showcase";
+        /* The radio is shared with the joined network: leave it first so the
+         * AP can take a clean non-DFS channel of its own. */
+        if (en0_has_ipv4()) showcase_hold_other_wifi();
+        NSString *dhcpd = [[[NSBundle mainBundle] bundlePath]
+            stringByAppendingPathComponent:@"dhcpd_mini"];
+        int rc = ios8_ap_start(ssid.UTF8String, pass.UTF8String,
+                               dhcpd.fileSystemRepresentation, 36);
+        ip_log("[HOTSPOT] ios8 ap start rc=%d ssid='%s'", rc, ssid.UTF8String);
+        return rc == 0;
+    }
     id manager = showcase_mis_manager();
     if (!manager) return NO;
     ((void (*)(id, SEL, int))objc_msgSend)(
@@ -1441,6 +1505,7 @@ static BOOL showcase_set_hotspot(BOOL on) {
 }
 
 static void showcase_set_hotspot_discovery(BOOL discoverable) {
+    if (showcase_is_ios8()) return;   /* nothing to advertise through wifid */
     void (*setDiscovery)(void *, int) =
         showcase_mobilewifi_symbol("WiFiManagerClientSetMISDiscoveryState");
     void *manager = showcase_wifi_manager();
@@ -1525,6 +1590,7 @@ static void send_video_resync_request(void) {
  * ═══════════════════════════════════════════════════════════════ */
 
 static BOOL is_ap_up(void) {
+    if (showcase_is_ios8()) return ios8_ap_is_up() ? YES : NO;
     struct ifaddrs *ifa = NULL, *cur;
     if (getifaddrs(&ifa) != 0) return NO;
     BOOL up = NO;
@@ -1747,6 +1813,11 @@ static pid_t spawn_daemon(const char *path, char *const argv[], const char *logf
     pid_t pid = 0;
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
+    /* Keep the last run's log: a helper that died mid-session is the one
+     * worth reading, and the automatic restart would otherwise wipe it. */
+    char previous[PATH_MAX];
+    snprintf(previous, sizeof(previous), "%s.prev", logfile);
+    rename(logfile, previous);
     posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_addopen(&actions, 1, logfile, O_WRONLY|O_CREAT|O_TRUNC, 0644);
     posix_spawn_file_actions_adddup2(&actions, 1, 2);
@@ -1778,6 +1849,27 @@ static BOOL pid_alive(pid_t pid) {
     if (reaped == pid) return NO;
     if (reaped < 0 && errno == ECHILD) return kill(pid, 0) == 0;
     return YES;
+}
+
+/* Say how a helper went away, so a crash (SIGBUS, SIGSEGV) is not mistaken
+ * for the iPhone ending the session. Waits up to a second for it to exit. */
+static void log_helper_exit(pid_t pid, const char *name) {
+    if (pid <= 0) return;
+    for (int i = 0; i < 10; i++) {
+        int status = 0;
+        pid_t reaped = waitpid(pid, &status, WNOHANG);
+        if (reaped == pid) {
+            if (WIFSIGNALED(status))
+                ip_log("%s crashed with signal %d (%s)", name,
+                       WTERMSIG(status), strsignal(WTERMSIG(status)));
+            else if (WIFEXITED(status))
+                ip_log("%s exited with status %d", name, WEXITSTATUS(status));
+            return;
+        }
+        if (reaped < 0) return;
+        usleep(100000);
+    }
+    ip_log("%s is still running after its connection closed", name);
 }
 
 static BOOL wait_for_bt_ready_or_exit(pid_t pid, int seconds) {
@@ -2246,9 +2338,16 @@ static OSStatus carplay_aac_input_callback(
 
     NSError *sessionError = nil;
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    [session setCategory:AVAudioSessionCategoryPlayback
-                    mode:AVAudioSessionModeDefault
-                 options:0 error:&sessionError];
+    /* setCategory:mode:options:error: is iOS 10+; iOS 8 only has the
+     * category+options variant, and the mode is Default anyway. */
+    if ([session respondsToSelector:@selector(setCategory:mode:options:error:)]) {
+        [session setCategory:AVAudioSessionCategoryPlayback
+                        mode:AVAudioSessionModeDefault
+                     options:0 error:&sessionError];
+    } else {
+        [session setCategory:AVAudioSessionCategoryPlayback
+                 withOptions:0 error:&sessionError];
+    }
     if (!sessionError) [session setActive:YES error:&sessionError];
     if (sessionError) {
         ip_log("audio session activation failed: %s",
@@ -2854,7 +2953,7 @@ static UIImage *showcase_star_image(CGFloat side);
 }
 
 - (void)openGitHub {
-    [[UIApplication sharedApplication] openURL:[NSURL URLWithString:GITHUB_URL] options:@{} completionHandler:nil];
+    sc_open_url([NSURL URLWithString:GITHUB_URL]);
     [self close];
 }
 
@@ -2940,7 +3039,8 @@ static UIImage *showcase_star_image(CGFloat side);
     NSMutableData *records = [NSMutableData data];
     for (UITouch *touch in touches) {
         NSArray<UITouch *> *samples = nil;
-        if (phase == TOUCH_MOVE) {
+        if (phase == TOUCH_MOVE &&
+            [event respondsToSelector:@selector(coalescedTouchesForTouch:)]) {
             samples = [event coalescedTouchesForTouch:touch];
         }
         if (samples.count == 0) samples = @[touch];
@@ -3232,6 +3332,11 @@ typedef NS_ENUM(NSInteger, ConnectStep) {
 /* The iPhone ended a running session; start again and wait for it, as a car
  * head unit does. The Stop button never sets this. */
 @property (nonatomic, assign) BOOL restartAfterStop;
+/* The session dropped without the user asking to stop.  On iOS 8 the softAP
+ * must survive that: tearing it down and rebuilding it makes the driver
+ * reject RSN, so every later 4-way handshake times out.  Set only on the
+ * session-drop path; the Stop button leaves it NO so the AP really goes away. */
+@property (nonatomic, assign) BOOL keepHotspotOnStop;
 
 /* Lifecycle */
 @property (nonatomic, assign) UIBackgroundTaskIdentifier bgTask;
@@ -3547,6 +3652,18 @@ static pid_t reusable_baa_broker(void) {
 - (void)handleBackground {
     if (self.state != StateIdle && self.state != StateStopping) {
         ip_log("backgrounded — preserving CarPlay session");
+        /* iOS 8 suspends an app that has no background task, which breaks the
+         * IPC pipe to carplay_services and makes the phone look like it ended
+         * the session.  Ask for execution time so the live session survives a
+         * trip to the Home screen. */
+        [self endBackgroundTask];
+        UIApplication *app = [UIApplication sharedApplication];
+        __weak AppDelegate *weakSelf = self;
+        self.bgTask = [app beginBackgroundTaskWithExpirationHandler:^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf endBackgroundTask];
+            });
+        }];
         g_video_suspended = 1;
         g_video_needs_resync = 1;
         send_app_visibility(0);
@@ -3803,6 +3920,12 @@ static pid_t reusable_baa_broker(void) {
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        /* Keep the receiver awake while CarPlay runs. Auto-lock sleeps the
+         * device, and sleep powers the Wi-Fi radio off, which takes the
+         * hotspot and the session down with it. Nobody touches the receiver
+         * while music or navigation plays, so the idle timer does fire. */
+        [UIApplication sharedApplication].idleTimerDisabled =
+            (s != StateIdle && s != StateStopping);
         if (s == StatePreparingNet)
             [self completeConnectStep:ConnectStepBluetooth];
         else if (s == StateAwaitingPhone)
@@ -4154,7 +4277,9 @@ static pid_t reusable_baa_broker(void) {
     ip_log("startFlow: car='%s' ssid='%s'",
            [self.cars.selected.name UTF8String],
            [self.cars.apSSID UTF8String]);
-    NSString *deviceName = hotspot_name();
+    /* On iOS 8 Showcase names its own access point, so the device name
+     * does not matter there. */
+    NSString *deviceName = showcase_is_ios8() ? nil : hotspot_name();
     if (deviceName && ![deviceName isEqualToString:self.cars.apSSID])
         ip_log("[HOTSPOT] WARNING: hotspot is named '%s' but Showcase sends '%s'",
                deviceName.UTF8String, self.cars.apSSID.UTF8String);
@@ -4188,8 +4313,12 @@ static pid_t reusable_baa_broker(void) {
             return;
         }
         if (attempt == 0) {
-            /* Turn the hotspot off at stop only if Showcase turned it on. */
-            [[NSUserDefaults standardUserDefaults] setBool:(state != MIS_STATE_ON)
+            /* Turn the hotspot off at stop only if Showcase turned it on.
+             * On iOS 8 an AP on ap1 can only be ours, and keeping ownership
+             * across a session drop lets the eventual Stop tear it down. */
+            BOOL owned = (state != MIS_STATE_ON);
+            if (showcase_is_ios8() && state == MIS_STATE_ON) owned = YES;
+            [[NSUserDefaults standardUserDefaults] setBool:owned
                                                     forKey:HOTSPOT_OWNED_KEY];
         }
         if (state == MIS_STATE_ON && !is_ap_up()) {
@@ -4197,7 +4326,7 @@ static pid_t reusable_baa_broker(void) {
             showcase_set_hotspot(NO);
             usleep(1000000);
         }
-        if (attempt == 1) {
+        if (attempt == 1 && !showcase_is_ios8()) {
             showcase_set_wifi_power(NO);
             sleep(3);
             showcase_set_wifi_power(YES);
@@ -4227,7 +4356,7 @@ static pid_t reusable_baa_broker(void) {
     self.hotspotWatchdog = nil;
     if (self.state != StateAwaitingAP || self.hotspotManual) return;
     ip_log("[HOTSPOT] attempt %ld did not bring up %s", (long)self.hotspotAttempt,
-           AP_INTERFACE);
+           showcase_ap_name());
     self.hotspotAttempt += 1;
     if (self.hotspotAttempt <= 1) {
         [self startHotspotAttempt];
@@ -4265,6 +4394,13 @@ static pid_t reusable_baa_broker(void) {
 }
 
 - (void)beginAWDLSuppression {
+    /* On iOS 8 the driver tears AWDL down by itself when the softAP starts
+     * ("Tearing down AWDL before bringing up softAP"), so forcing awdl0 down
+     * every 10 s only adds churn under a live AP. */
+    if (showcase_is_ios8()) {
+        ip_log("AWDL left alone on iOS 8");
+        return;
+    }
     if (__sync_bool_compare_and_swap(&g_awdl_suppressed, 0, 1)) {
         awdl_suppress(YES);
         ip_log("AWDL suppressed for the duration of the session");
@@ -4648,6 +4784,15 @@ static pid_t reusable_baa_broker(void) {
                : (priority == CarPlayVideoPerformance ? "performance" : "custom"),
            receiverAudio ? "receiver" : "sender",
            rightHandDrive ? "right" : "left");
+    /* Tell the service helper which interface CarPlay runs on. When Showcase
+     * keeps the iPad's own Wi-Fi for the session the hotspot bridge carries
+     * the traffic; otherwise the phone and the iPad meet on the existing
+     * Wi-Fi network, and the dead bridge must not be advertised. */
+    const char *carplayInterface =
+        showcase_is_ios8()
+            ? AP_INTERFACE_IOS8
+            : ([[NSUserDefaults standardUserDefaults] boolForKey:DEDICATED_RADIO_KEY]
+                ? "bridge100" : "en0");
     char *svcArgv[] = {
         (char*)SVC_HELPER_NAME,
         (char*)"--name", nameBuf,
@@ -4656,9 +4801,14 @@ static pid_t reusable_baa_broker(void) {
         (char*)"--fps", fpsBuf,
         (char*)"--screen-rcvbuf", receiveBufferBuf,
         (char*)"--audio", (char*)(receiverAudio ? "receiver" : "sender"),
-        rightHandDrive ? (char*)"--right-hand-drive" : NULL,
+        (char*)"--iface", (char*)carplayInterface,
+        NULL, NULL,   /* optional flags, filled in below */
         NULL
     };
+    size_t optionalFlag = sizeof(svcArgv) / sizeof(svcArgv[0]) - 3;
+    /* On iOS 8 the phone must not doze; see start_peer_keepalive. */
+    if (showcase_is_ios8()) svcArgv[optionalFlag++] = (char*)"--keep-peer-awake";
+    if (rightHandDrive) svcArgv[optionalFlag++] = (char*)"--right-hand-drive";
     /*
      * The service log is the only record of encrypted RTSP negotiation and
      * transport arrival. Keep it for every run; spawn_daemon truncates the
@@ -4724,7 +4874,9 @@ static pid_t reusable_baa_broker(void) {
 
 - (void)stopFlow {
     BOOL restart = self.restartAfterStop;
+    BOOL keepAP = self.keepHotspotOnStop;
     self.restartAfterStop = NO;
+    self.keepHotspotOnStop = NO;
     [self endAWDLSuppression];
     [self stopNetworkDumpCaptureWithReason:@"user cancelled / stopping flow"];
     [self endBackgroundTask];
@@ -4740,7 +4892,16 @@ static pid_t reusable_baa_broker(void) {
         __sync_add_and_fetch(&g_touch_epoch, 1);
         g_carplay_w = 0; g_carplay_h = 0;
         g_video_suspended = 0;
-        g_video_needs_resync = 0;
+        /* A dropped session leaves stale frames in the display layer.  Force a
+         * clean start on the next session: flush the layer and wait for an IDR
+         * instead of playing catch-up with old frames. */
+        g_video_needs_resync = 1;
+        __weak AppDelegate *weakSelf = self;
+        dispatch_async(self.videoQueue, ^{
+            AVSampleBufferDisplayLayer *layer =
+                (AVSampleBufferDisplayLayer *)weakSelf.videoView.layer;
+            [layer flushAndRemoveImage];
+        });
 
         kill_pid(self.carplayServicesPid); self.carplayServicesPid = 0;
         kill_pid(self.carplayBtPid);       self.carplayBtPid = 0;
@@ -4759,9 +4920,19 @@ static pid_t reusable_baa_broker(void) {
         }
         if ([[NSUserDefaults standardUserDefaults] boolForKey:HOTSPOT_OWNED_KEY]) {
             showcase_set_hotspot_discovery(NO);
-            showcase_set_hotspot(NO);
-            [[NSUserDefaults standardUserDefaults] removeObjectForKey:HOTSPOT_OWNED_KEY];
-            ip_log("[HOTSPOT] turned off the hotspot Showcase started");
+            if (showcase_is_ios8() && keepAP && ios8_ap_is_up()) {
+                /* The phone dropped the session (screen lock, sleep, app went
+                 * away).  Leave the BSS up for now so the held network stays
+                 * paused and the radio does not churn; the next ios8_ap_start
+                 * tears this stale BSS down and builds a clean one, which is
+                 * what clears the departed STA's RSN state.  Ownership stays
+                 * set so an explicit Stop still tears the AP down. */
+                ip_log("[HOTSPOT] leaving the AP up for the next rebuild");
+            } else {
+                showcase_set_hotspot(NO);
+                [[NSUserDefaults standardUserDefaults] removeObjectForKey:HOTSPOT_OWNED_KEY];
+                ip_log("[HOTSPOT] turned off the hotspot Showcase started");
+            }
         }
         showcase_release_other_wifi("CarPlay stopped");
 
@@ -4849,10 +5020,10 @@ static pid_t reusable_baa_broker(void) {
     NSURL *u = [NSURL URLWithString:@"App-Prefs:root=INTERNET_TETHERING"];
     UIApplication *a = [UIApplication sharedApplication];
     if ([a canOpenURL:u]) {
-        [a openURL:u options:@{} completionHandler:nil];
+        sc_open_url(u);
     } else {
         u = [NSURL URLWithString:@"prefs:root=INTERNET_TETHERING"];
-        [a openURL:u options:@{} completionHandler:nil];
+        sc_open_url(u);
     }
 }
 
@@ -5145,20 +5316,20 @@ static NSString *hotspot_name(void) {
      * RTP timing analysis. The larger capture buffer is flushed normally
      * when SIGINT stops tcpdump. */
     char *argvTimed[] = {
-        (char*)"tcpdump", (char*)"-i", (char*)AP_INTERFACE,
+        (char*)"tcpdump", (char*)"-i", (char*)showcase_ap_name(),
         (char*)"-B", (char*)"4096", (char*)"-s", (char*)"256",
         (char*)"-G", (char*)"300", (char*)"-W", (char*)"1",
         (char*)"-w", (char*)[pcapPath UTF8String], NULL
     };
     char *argvPlain[] = {
-        (char*)"tcpdump", (char*)"-i", (char*)AP_INTERFACE,
+        (char*)"tcpdump", (char*)"-i", (char*)showcase_ap_name(),
         (char*)"-B", (char*)"4096", (char*)"-s", (char*)"256",
         (char*)"-w", (char*)[pcapPath UTF8String], NULL
     };
 
     char **argv = useSelfTimeout ? argvPlain : argvTimed;
     ip_log("tcpdump spawn: %s -i %s -B 4096 -s 256 %s-w %s",
-           tcpdump, AP_INTERFACE, useSelfTimeout ? "" : "-G 300 -W 1 ",
+           tcpdump, showcase_ap_name(), useSelfTimeout ? "" : "-G 300 -W 1 ",
            [pcapPath UTF8String]);
 
     int err = posix_spawn(&pid, tcpdump, &actions, NULL, argv, environ);
@@ -5196,7 +5367,7 @@ static NSString *hotspot_name(void) {
         [ac addAction:[UIAlertAction actionWithTitle:L(@"Open Sileo")
             style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
                 NSURL *u = [NSURL URLWithString:@"sileo://package/tcpdump"];
-                [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
+                sc_open_url(u);
             }]];
         [ac addAction:[UIAlertAction actionWithTitle:L(@"OK")
             style:UIAlertActionStyleCancel handler:nil]];
@@ -5220,7 +5391,7 @@ static NSString *hotspot_name(void) {
     }
 
     if (!is_ap_up()) {
-        ip_log("tcpdump warning: %s is not up yet; capture may exit", AP_INTERFACE);
+        ip_log("tcpdump warning: %s is not up yet; capture may exit", showcase_ap_name());
     }
 
     NSString *stamp = [self timestampStringForFilename];
@@ -5488,6 +5659,7 @@ static NSString *hotspot_name(void) {
         close(c);
         self.clientFd = -1;
         ip_log("services disconnected");
+        log_helper_exit(self.carplayServicesPid, "carplay_services");
         dispatch_async(dispatch_get_main_queue(), ^{
             [self endAWDLSuppression];
         });
@@ -5495,6 +5667,14 @@ static NSString *hotspot_name(void) {
          * Wi-Fi, and when it fails while connecting. */
         if (self.state != StateIdle && self.state != StateStopping) {
             BOOL wasActive = self.state == StateActive;
+            /* On iOS 8 keep the live BSS across *any* session drop, not only an
+             * active one.  Rebuilding the AP is what makes the driver reject
+             * RSN and breaks every later 4-way handshake, so a drop before the
+             * session reaches active (phone associated, CarPlay handshake
+             * failed) must not cost us the AP either.  A drop while waiting
+             * for the phone would otherwise tear the BSS down and force a
+             * rebuild on the retry. */
+            if (showcase_is_ios8()) self.keepHotspotOnStop = YES;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (wasActive) {
                     ip_log("[SESSION] iPhone ended the session; waiting for it again");
@@ -7042,7 +7222,7 @@ static BOOL g_settings_hardware_loading = NO;
             NSURL *u = [NSURL URLWithString:@"App-Prefs:root=General&path=About"];
             UIApplication *a = [UIApplication sharedApplication];
             if (![a canOpenURL:u]) u = [NSURL URLWithString:@"prefs:root=General&path=About"];
-            [a openURL:u options:@{} completionHandler:nil];
+            sc_open_url(u);
         }] height:52];
     }];
 }
@@ -7230,8 +7410,8 @@ static BOOL g_settings_hardware_loading = NO;
     }];
     [b card:^(SettingsCard *card) {
         [card addRow:[self actionRow:L(@"View Source") color:nil width:w enabled:YES action:^{
-            [[UIApplication sharedApplication] openURL:[NSURL URLWithString:
-                GITHUB_URL @"/blob/main/telemetry/worker.js"] options:@{} completionHandler:nil];
+            sc_open_url([NSURL URLWithString:
+                GITHUB_URL @"/blob/main/telemetry/worker.js"]);
         }] height:52];
     }];
 }
@@ -7319,7 +7499,7 @@ static BOOL g_settings_hardware_loading = NO;
             [card addRow:[self actionRow:L(@"Install tcpdump")
                 color:nil width:w enabled:YES action:^{
                     NSURL *u = [NSURL URLWithString:@"sileo://package/tcpdump"];
-                    [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
+                    sc_open_url(u);
                 }] height:52];
         } else if (capturing) {
             [card addRow:[self actionRow:L(@"Stop and Send Network Capture")
@@ -7684,7 +7864,7 @@ static BOOL g_settings_hardware_loading = NO;
     NSURL *u = [NSURL URLWithString:@"App-Prefs:root=General&path=About"];
     UIApplication *app = [UIApplication sharedApplication];
     if (![app canOpenURL:u]) u = [NSURL URLWithString:@"prefs:root=General&path=About"];
-    [app openURL:u options:@{} completionHandler:nil];
+    sc_open_url(u);
 }
 
 - (void)credsTapped {
