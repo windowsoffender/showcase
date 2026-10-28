@@ -141,6 +141,17 @@ static int create_ap_interface(void)
     return rc;
 }
 
+#define PHY_MODE_AUTO 0x01             /* apple80211 phy mode */
+
+/* The vendor IE wifid adds when asked for a CarPlay AP (AP_MODE_CARPLAY).
+ * With an IE list set the driver programs this ("Apple Device IE (Carplay)")
+ * instead of its own Apple vendor IE (00:17:f2 capabilities + BT MAC), which
+ * is what made iPhones list the AP as a Personal Hotspot with Low Data Mode.
+ * The firmware keeps an IE programmed earlier in the boot, so after switching
+ * from an older build it takes one reboot to drop it. */
+static const unsigned char carplay_ie[10] =
+    { 0xdd, 0x08, 0x00, 0xa0, 0x40, 0x00, 0x00, 0x02, 0x00, 0x20 };
+
 static int host_ap_mode(const char *ssid, const char *pass, int channel, int on)
 {
     if (!on)
@@ -173,7 +184,13 @@ static int host_ap_mode(const char *ssid, const char *pass, int channel, int on)
         *(uint16_t *)(cfg + 74) = 0;
         memcpy(cfg + 76, psk, 32);
     }
-    *(uint32_t *)(cfg + 208) = 1;      /* phy mode */
+    /* IE list: u32 length at +472, user pointer at +476 (armv7). */
+    *(uint32_t *)(cfg + 472) = sizeof carplay_ie;
+    *(uint32_t *)(cfg + 476) = (uint32_t)(uintptr_t)carplay_ie;
+
+    /* Phy mode, AUTO as wifid sends.  Asking for 11N|11A here is accepted but
+     * the beacon still has no HT IE: the driver keeps the softAP on 11a. */
+    *(uint32_t *)(cfg + 208) = PHY_MODE_AUTO;
     return ap_req(AP_IFNAME, IOC_HOST_AP_MODE, 1, cfg, sizeof cfg);
 }
 

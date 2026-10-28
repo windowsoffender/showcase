@@ -109,6 +109,9 @@ the socket starts a fresh instance that reads the new config.**
    +72  u16 pad
    +74  u16 pad
    +76  u8  psk[32]        PBKDF2-HMAC-SHA1(pass, ssid, 4096, 32)
+   +208 u32 phy_mode       = 1        (AUTO)
+   +472 u32 ie_len         = 10       CarPlay IE, see section 12
+   +476 u32 ie_ptr
    ```
 
    If the ioctl fails with "device not configured", retry once after 300 ms;
@@ -526,3 +529,44 @@ cp com.rostane.showcase.klog.plist /Library/LaunchDaemons/
 launchctl load /Library/LaunchDaemons/com.rostane.showcase.klog.plist
 ```
 
+
+## 12. Showing up as a car network instead of a Personal Hotspot
+
+iPhones listed the AP as a Personal Hotspot and turned on Low Data Mode. The
+reason is two Apple vendor IEs the driver adds to beacons and probe responses
+on its own (`Programming Apple Vendor IE (Capabilities)` and `(BT MAC
+address)` in the kernel log):
+
+```
+dd .. 00:17:f2 06 01 01 03 01 00 00
+dd .. 00:17:f2 06 02 01 06 <iPad BT MAC>
+```
+
+`iw dev <if> scan dump` hides vendor IEs. Use `scan dump -u` to see them.
+
+wifid's AP setup (`sub_9C7D4` in iOS 8.4.1 wifid) has two more fields in
+`apple80211_ap_mode`:
+
+```
++208  u32 phy_mode   = 1 (AUTO) unless AP_MODE_PHY_MODE is given
++472  u32 ie_len     \  AP_MODE_IE_LIST, or for AP_MODE_CARPLAY the
++476  u32 ie_ptr     /  built-in 10-byte IE below
+```
+
+`hotspot_ios8.c` now passes the CarPlay IE:
+
+```
+dd 08 00 a0 40 00 00 02 00 20
+```
+
+With an IE list set, the driver logs `Programming Apple Device IE (Carplay)`
+and skips its own Apple vendor IE. The beacon then only carries the CarPlay IE
+and the Broadcom one. The phone still joins and CarPlay runs as before.
+
+The firmware keeps a vendor IE programmed earlier in the same boot, so the
+first time you switch over from an older build you need one reboot.
+
+802.11n does not work this way. `phy_mode = 0x12` (11N|11A) is accepted, but
+the beacon still has no HT IE and the rates stay 6-54 Mbps.
+`APPLE80211_IOC_PHY_MODE` (14) returns `EOPNOTSUPP` on both `en0` and `ap1`.
+The softAP stays on 11a, which is plenty for CarPlay (2-4 Mbps).
