@@ -1246,7 +1246,27 @@ static void *showcase_wifi_manager(void) {
     return manager;
 }
 
-/* Returns the network that was left, or nil when none was joined. */
+/* Saved networks Showcase paused, as SSIDs. Older builds stored one string. */
+static NSArray<NSString *> *showcase_held_networks(void) {
+    id held = [[NSUserDefaults standardUserDefaults] objectForKey:HELD_WIFI_NETWORK_KEY];
+    if ([held isKindOfClass:[NSString class]]) return [held length] ? @[held] : @[];
+    return [held isKindOfClass:[NSArray class]] ? held : @[];
+}
+
+static void showcase_set_held_networks(NSArray<NSString *> *ssids) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (ssids.count) [defaults setObject:ssids forKey:HELD_WIFI_NETWORK_KEY];
+    else [defaults removeObjectForKey:HELD_WIFI_NETWORK_KEY];
+    [defaults synchronize];
+}
+
+static BOOL showcase_is_ios8(void);
+
+/* Leaves the joined network and pauses it for the session. On iOS 8 it also
+ * pauses every other saved network: the hotspot shares the radio, and each
+ * failed auto-join flips the country code (XZ, AE, DE). Under XZ channel 36
+ * is not allowed, so the hotspot stops beaconing and the phone loses it.
+ * Returns the network that was left, or nil when none was joined. */
 static NSString *showcase_hold_other_wifi(void) {
     void *manager = showcase_wifi_manager();
     CFArrayRef (*copyDevices)(void *) =
@@ -1259,11 +1279,16 @@ static NSString *showcase_hold_other_wifi(void) {
         showcase_mobilewifi_symbol("WiFiManagerClientDisableNetwork");
     CFStringRef (*ssidOf)(void *) =
         showcase_mobilewifi_symbol("WiFiNetworkGetSSID");
+    CFArrayRef (*copyNetworks)(void *) =
+        showcase_mobilewifi_symbol("WiFiManagerClientCopyNetworks");
+    Boolean (*isEnabled)(void *) =
+        showcase_mobilewifi_symbol("WiFiNetworkIsEnabled");
     if (!manager || !copyDevices || !copyCurrent || !disassociate ||
         !disable || !ssidOf) {
         ip_log("[RADIO] MobileWiFi unavailable; other Wi-Fi left joined");
         return nil;
     }
+    NSMutableArray<NSString *> *held = [showcase_held_networks() mutableCopy];
     CFArrayRef devices = copyDevices(manager);
     void *device = devices && CFArrayGetCount(devices) > 0
         ? (void *)CFArrayGetValueAtIndex(devices, 0) : NULL;
@@ -1273,9 +1298,7 @@ static NSString *showcase_hold_other_wifi(void) {
         CFStringRef name = ssidOf(network);
         ssid = name ? [(__bridge NSString *)name copy] : nil;
         if (ssid.length) {
-            [[NSUserDefaults standardUserDefaults] setObject:ssid
-                                                      forKey:HELD_WIFI_NETWORK_KEY];
-            [[NSUserDefaults standardUserDefaults] synchronize];
+            if (![held containsObject:ssid]) [held addObject:ssid];
             disable(manager, network);
             int rc = disassociate(device);
             ip_log("[RADIO] left '%s' for the session (disassociate rc=%d)",
@@ -1286,22 +1309,36 @@ static NSString *showcase_hold_other_wifi(void) {
         ip_log("[RADIO] no other Wi-Fi network joined");
     }
     if (devices) CFRelease(devices);
+
+    if (showcase_is_ios8() && copyNetworks) {
+        CFArrayRef networks = copyNetworks(manager);
+        for (CFIndex i = 0; networks && i < CFArrayGetCount(networks); i++) {
+            void *saved = (void *)CFArrayGetValueAtIndex(networks, i);
+            CFStringRef name = ssidOf(saved);
+            NSString *savedSSID = name ? (__bridge NSString *)name : nil;
+            /* One the user turned off stays theirs; only auto-join ones are held. */
+            if (!savedSSID.length || [held containsObject:savedSSID] ||
+                (isEnabled && !isEnabled(saved))) continue;
+            disable(manager, saved);
+            [held addObject:[savedSSID copy]];
+            ip_log("[RADIO] paused saved network '%s' for the session", savedSSID.UTF8String);
+        }
+        if (networks) CFRelease(networks);
+    }
+    showcase_set_held_networks(held);
     return ssid;
 }
 
-static BOOL showcase_is_ios8(void);
-
 static void showcase_release_other_wifi(const char *reason) {
-    NSString *ssid = [[NSUserDefaults standardUserDefaults]
-        stringForKey:HELD_WIFI_NETWORK_KEY];
-    if (!ssid.length) return;
+    NSArray<NSString *> *held = showcase_held_networks();
+    if (!held.count) return;
     /* On iOS 8 the hotspot is a softAP this process brought up on the radio.
      * Re-enabling the joined network would make the station re-associate and
      * tear the AP (and the CarPlay link) down, so keep it paused until an
      * explicit stop. */
     if (showcase_is_ios8() && ios8_ap_is_up()) {
-        ip_log("[RADIO] keeping '%s' paused while the AP is up (%s)",
-               ssid.UTF8String, reason);
+        ip_log("[RADIO] keeping %s paused while the AP is up (%s)",
+               [held componentsJoinedByString:@", "].UTF8String, reason);
         return;
     }
     void *manager = showcase_wifi_manager();
@@ -1311,23 +1348,24 @@ static void showcase_release_other_wifi(const char *reason) {
         showcase_mobilewifi_symbol("WiFiManagerClientEnableNetwork");
     CFStringRef (*ssidOf)(void *) =
         showcase_mobilewifi_symbol("WiFiNetworkGetSSID");
-    BOOL restored = NO;
+    NSMutableSet<NSString *> *restored = [NSMutableSet set];
     if (manager && copyNetworks && enable && ssidOf) {
         CFArrayRef networks = copyNetworks(manager);
         for (CFIndex i = 0; networks && i < CFArrayGetCount(networks); i++) {
             void *network = (void *)CFArrayGetValueAtIndex(networks, i);
             CFStringRef name = ssidOf(network);
-            if (name && [(__bridge NSString *)name isEqualToString:ssid]) {
+            NSString *ssid = name ? (__bridge NSString *)name : nil;
+            if (ssid && [held containsObject:ssid]) {
                 enable(manager, network);
-                restored = YES;
+                [restored addObject:[ssid copy]];
             }
         }
         if (networks) CFRelease(networks);
     }
-    ip_log("[RADIO] %s '%s' (%s)", restored ? "re-enabled" : "could not find",
-           ssid.UTF8String, reason);
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:HELD_WIFI_NETWORK_KEY];
-    [[NSUserDefaults standardUserDefaults] synchronize];
+    for (NSString *ssid in held)
+        ip_log("[RADIO] %s '%s' (%s)", [restored containsObject:ssid] ? "re-enabled" : "could not find",
+               ssid.UTF8String, reason);
+    showcase_set_held_networks(nil);
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -3367,6 +3405,50 @@ static void showcase_forget_iphone(NSString *address) {
 static UIEdgeInsets showcase_safe_insets(UIView *view);
 
 /* ═══════════════════════════════════════════════════════════════
+ * Other iPad apps: the driver can leave CarPlay for iDash or Jellyfin while
+ * the session keeps running behind them.
+ * ═══════════════════════════════════════════════════════════════ */
+
+/* iOS gives a backgrounded app about three minutes, and a suspended Showcase
+ * drops the CarPlay session. A BackBoard process assertion keeps it running
+ * for as long as it is held. iOS 8 refuses FinishTaskUnbounded (10004) to an
+ * app even with the entitlement but grants Activation (10000), so the reasons
+ * are tried in order and the first one granted is kept. */
+static id showcase_keep_awake(unsigned reason, void (^granted)(BOOL acquired)) {
+    dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
+    Class assertion = NSClassFromString(@"BKSProcessAssertion");
+    SEL init = NSSelectorFromString(@"initWithPID:flags:reason:name:withHandler:");
+    if (![assertion instancesRespondToSelector:init]) {
+        ip_log("[KEEP-AWAKE] BKSProcessAssertion unavailable");
+        return nil;
+    }
+    /* PreventSuspend | PreventThrottleDownCPU | WantsForegroundResourcePriority */
+    unsigned flags = 1 | 2 | 8;
+    return ((id (*)(id, SEL, int, unsigned, unsigned, NSString *, void (^)(BOOL)))objc_msgSend)(
+        [assertion alloc], init, getpid(), flags, reason, @"Showcase CarPlay session",
+        ^(BOOL acquired) {
+            ip_log("[KEEP-AWAKE] reason %u %s", reason, acquired ? "acquired" : "refused");
+            dispatch_async(dispatch_get_main_queue(), ^{ granted(acquired); });
+        });
+}
+
+static void showcase_release_keep_awake(id assertion) {
+    SEL invalidate = NSSelectorFromString(@"invalidate");
+    if ([assertion respondsToSelector:invalidate])
+        ((void (*)(id, SEL))objc_msgSend)(assertion, invalidate);
+}
+
+static BOOL showcase_open_app(NSString *bundleID) {
+    id workspace = ((id (*)(id, SEL))objc_msgSend)(
+        NSClassFromString(@"LSApplicationWorkspace"), NSSelectorFromString(@"defaultWorkspace"));
+    SEL open = NSSelectorFromString(@"openApplicationWithBundleID:");
+    BOOL opened = [workspace respondsToSelector:open] &&
+        ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(workspace, open, bundleID);
+    ip_log("[APPS] open %s: %s", bundleID.UTF8String, opened ? "ok" : "failed");
+    return opened;
+}
+
+/* ═══════════════════════════════════════════════════════════════
  * AppDelegate — state machine, UI, IPC
  * ═══════════════════════════════════════════════════════════════ */
 
@@ -3390,6 +3472,7 @@ static UIEdgeInsets showcase_safe_insets(UIView *view);
 @property (nonatomic, strong) UIButton *primaryButton;     /* Start CarPlay / Back to CarPlay / Open Settings */
 @property (nonatomic, strong) UIButton *phoneButton;       /* Choose iPhone */
 @property (nonatomic, strong) UIButton *secondaryButton;   /* Cancel / Disconnect */
+@property (nonatomic, strong) UIButton *fixButton;         /* Fix Hotspot, while waiting */
 @property (nonatomic, strong) UIButton *dashSettingsButton;
 @property (nonatomic, strong) UILabel  *settingsHint;
 @property (nonatomic, strong) UILabel  *versionLabel;
@@ -3420,9 +3503,13 @@ static UIEdgeInsets showcase_safe_insets(UIView *view);
  * reject RSN, so every later 4-way handshake times out.  Set only on the
  * session-drop path; the Stop button leaves it NO so the AP really goes away. */
 @property (nonatomic, assign) BOOL keepHotspotOnStop;
+/* Fix Hotspot was tapped once; the next tap restarts the iPad. */
+@property (nonatomic, assign) BOOL confirmingFix;
 
 /* Lifecycle */
 @property (nonatomic, assign) UIBackgroundTaskIdentifier bgTask;
+@property (nonatomic, strong) id keepAwake;    /* held while a session runs in the background */
+@property (nonatomic, strong) dispatch_source_t backgroundHeartbeat;
 
 /* State */
 @property (nonatomic, assign) ShowcaseState state;
@@ -3754,6 +3841,20 @@ static pid_t reusable_baa_broker(void) {
                 [weakSelf endBackgroundTask];
             });
         }];
+        if (!self.keepAwake) [self holdKeepAwake:@[@10004, @10000, @4]];
+        /* A minute-by-minute line shows in the log whether iOS let the
+         * session keep running behind the other app. */
+        if (!self.backgroundHeartbeat) {
+            __block int minutes = 0;
+            self.backgroundHeartbeat = dispatch_source_create(
+                DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(self.backgroundHeartbeat,
+                dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), 60 * NSEC_PER_SEC, NSEC_PER_SEC);
+            dispatch_source_set_event_handler(self.backgroundHeartbeat, ^{
+                ip_log("[KEEP-AWAKE] still running in the background (%d min)", ++minutes);
+            });
+            dispatch_resume(self.backgroundHeartbeat);
+        }
         g_video_suspended = 1;
         g_video_needs_resync = 1;
         send_app_visibility(0);
@@ -3767,6 +3868,7 @@ static pid_t reusable_baa_broker(void) {
 
 - (void)handleForeground {
     [self endBackgroundTask];
+    [self releaseKeepAwake];
     ip_log("foregrounded — continuing state=%ld", (long)self.state);
     if (self.state == StateActive || self.state == StateAwaitingPhone) {
         g_video_needs_resync = 1;
@@ -3790,6 +3892,38 @@ static pid_t reusable_baa_broker(void) {
     showcase_release_other_wifi("app terminating");
     [self stopNetworkDumpCaptureWithReason:@"app terminating"];
     /* The BAA broker stays up so the next launch can reuse its certificate. */
+}
+
+- (void)holdKeepAwake:(NSArray<NSNumber *> *)reasons {
+    if (!reasons.count) {
+        ip_log("[KEEP-AWAKE] no assertion granted; iOS may suspend Showcase");
+        return;
+    }
+    __weak AppDelegate *weakSelf = self;
+    __block __weak id weakAssertion = nil;
+    id assertion = showcase_keep_awake(reasons.firstObject.unsignedIntValue, ^(BOOL acquired) {
+        AppDelegate *strongSelf = weakSelf;
+        id current = weakAssertion;
+        /* Released, or replaced by a newer hold, while this one was pending. */
+        if (!strongSelf || !current || strongSelf.keepAwake != current) return;
+        if (acquired) return;
+        showcase_release_keep_awake(current);
+        strongSelf.keepAwake = nil;
+        [strongSelf holdKeepAwake:[reasons subarrayWithRange:NSMakeRange(1, reasons.count - 1)]];
+    });
+    weakAssertion = assertion;
+    self.keepAwake = assertion;
+}
+
+- (void)releaseKeepAwake {
+    if (self.backgroundHeartbeat) {
+        dispatch_source_cancel(self.backgroundHeartbeat);
+        self.backgroundHeartbeat = nil;
+    }
+    if (!self.keepAwake) return;
+    showcase_release_keep_awake(self.keepAwake);
+    self.keepAwake = nil;
+    ip_log("[KEEP-AWAKE] released");
 }
 
 - (void)endBackgroundTask {
@@ -3879,6 +4013,7 @@ static pid_t reusable_baa_broker(void) {
     self.primaryButton = [self dashboardButton:YES action:@selector(primaryTapped)];
     self.phoneButton = [self dashboardButton:NO action:@selector(phoneTapped)];
     self.secondaryButton = [self dashboardButton:NO action:@selector(secondaryTapped)];
+    self.fixButton = [self dashboardButton:NO action:@selector(fixHotspotTapped)];
     self.dashSettingsButton = [self dashboardButton:NO action:@selector(settingsTapped)];
     [self.dashSettingsButton setTitle:L(@"Settings") forState:UIControlStateNormal];
     self.settingsHint = [self dashboardLabel];
@@ -3958,7 +4093,8 @@ static pid_t reusable_baa_broker(void) {
     self.eyebrowLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     self.headlineLabel.font = [UIFont systemFontOfSize:(phone ? 22 : 30) weight:UIFontWeightSemibold];
     self.hintLabel.font = [UIFont systemFontOfSize:(phone ? 14 : 16) weight:UIFontWeightRegular];
-    for (UIButton *b in @[self.primaryButton, self.phoneButton, self.secondaryButton, self.dashSettingsButton])
+    for (UIButton *b in @[self.primaryButton, self.phoneButton, self.secondaryButton,
+                          self.fixButton, self.dashSettingsButton])
         b.titleLabel.font = [UIFont systemFontOfSize:(phone ? 16 : 18)
             weight:(b == self.primaryButton ? UIFontWeightSemibold : UIFontWeightMedium)];
 
@@ -3993,6 +4129,7 @@ static pid_t reusable_baa_broker(void) {
         add(self.primaryButton, innerW, btnH, 12);
         add(self.phoneButton, innerW, smallBtnH, 12);
         add(self.secondaryButton, innerW, smallBtnH, 12);
+        add(self.fixButton, innerW, smallBtnH, 12);
         CGFloat total = 0;
         for (NSUInteger i = 0; i < items.count; i++) {
             total += [items[i][2] doubleValue];
@@ -4025,7 +4162,7 @@ static pid_t reusable_baa_broker(void) {
         view.frame = CGRectMake(cardX + pad, y, width, height);
         y += height + [item[3] doubleValue];
     }
-    for (UIButton *b in @[self.primaryButton, self.phoneButton, self.secondaryButton])
+    for (UIButton *b in @[self.primaryButton, self.phoneButton, self.secondaryButton, self.fixButton])
         b.layer.cornerRadius = b.bounds.size.height / 2.0;
 
     /* Settings column */
@@ -4202,6 +4339,9 @@ static pid_t reusable_baa_broker(void) {
     NSString *phoneName = phoneAddress ? showcase_iphone_name(phoneAddress) : nil;
     NSString *headline = nil, *hint = nil, *primary = nil, *secondary = nil;
     BOOL choosePhone = YES;
+    /* Only while waiting on the hotspot or the iPhone, where a stuck AP shows. */
+    BOOL offerFix = showcase_is_ios8() &&
+        (self.state == StateAwaitingAP || self.state == StateAwaitingPhone);
 
     switch (self.state) {
         case StateIdle:
@@ -4298,6 +4438,12 @@ static pid_t reusable_baa_broker(void) {
     self.hintLabel.hidden = hint == nil;
     [self setDashboardButton:self.primaryButton title:primary];
     [self setDashboardButton:self.secondaryButton title:secondary];
+    if (!offerFix) self.confirmingFix = NO;
+    [self setDashboardButton:self.fixButton title:!offerFix ? nil
+        : self.confirmingFix ? L(@"Tap Again to Restart iPad") : L(@"Fix Hotspot")];
+    [self.fixButton setTitleColor:self.confirmingFix
+        ? [UIColor colorWithRed:1.0 green:0.42 blue:0.38 alpha:1] : [UIColor whiteColor]
+                         forState:UIControlStateNormal];
     [self setDashboardButton:self.phoneButton title:!choosePhone ? nil
         : phoneName ? [NSString stringWithFormat:@"%@ · %@", L(@"Choose iPhone"), phoneName]
                     : L(@"Choose iPhone")];
@@ -4330,6 +4476,33 @@ static pid_t reusable_baa_broker(void) {
 }
 
 - (void)phoneTapped { [self presentSettingsPage:@"iphones"]; }
+
+/* Once the driver has rejected the AP's RSN setup, every WPA handshake
+ * times out (deauth reason 15) and the phone never gets on. Rebuilding the AP
+ * and power cycling Wi-Fi both leave it that way; only a restart clears it.
+ * The first tap asks, the second restarts the iPad. */
+- (void)fixHotspotTapped {
+    if (!self.confirmingFix) {
+        self.confirmingFix = YES;
+        [self renderState];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!self.confirmingFix) return;
+            self.confirmingFix = NO;
+            [self renderState];
+        });
+        return;
+    }
+    self.confirmingFix = NO;
+    ip_log("[HOTSPOT] Fix Hotspot confirmed; restarting the iPad");
+    [self renderState];
+    dispatch_async(self.bgQueue, ^{
+        const char *launchctl = launchctl_path();
+        char *rebootArgv[] = { (char *)"launchctl", (char *)"reboot", NULL };
+        if (launchctl) run_blocking(launchctl, rebootArgv);
+        ip_log("[HOTSPOT] WARNING: restart did not happen");
+    });
+}
 - (void)settingsTapped { [self presentSettingsPage:nil]; }
 
 /* Picks the iPhone that Bluetooth pages; nil waits for a new one to pair.
@@ -4472,7 +4645,9 @@ static pid_t reusable_baa_broker(void) {
             else if ([action hasPrefix:@"secondary"]) [self secondaryTapped];
             else if ([action hasPrefix:@"chrome"]) [self showChrome];
             else if ([action hasPrefix:@"pair"]) [self chooseIphone:nil];
+            else if ([action hasPrefix:@"fix"]) [self fixHotspotTapped];
             else if ([action hasPrefix:@"choose:"]) [self chooseIphone:[action substringFromIndex:7]];
+            else if ([action hasPrefix:@"launch:"]) showcase_open_app([action substringFromIndex:7]);
             else if ([action hasPrefix:@"icon:"]) {
                 NSString *icon = [action substringFromIndex:5];
                 self.cars.selected.icon = icon.length ? icon : nil;
@@ -5136,6 +5311,8 @@ static pid_t reusable_baa_broker(void) {
     [self endAWDLSuppression];
     [self stopNetworkDumpCaptureWithReason:@"user cancelled / stopping flow"];
     [self endBackgroundTask];
+    /* A restart waits for the iPhone again, even behind another app. */
+    if (!restart) [self releaseKeepAwake];
     [self.apPollTimer invalidate]; self.apPollTimer = nil;
     [self.hotspotWatchdog invalidate]; self.hotspotWatchdog = nil;
     [self.discoveryTimer invalidate]; self.discoveryTimer = nil;

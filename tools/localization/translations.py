@@ -372,4 +372,10 @@ T = {
         'Tu iPhone mostrará el icono nuevo la próxima vez que se conecte CarPlay.',
         'iPhone 会在下次连接 CarPlay 时显示新图标。',
         '次にCarPlayが接続したときにiPhoneに新しいアイコンが表示されます。'),
+    'Fix Hotspot': ('Réparer le point d’accès', 'Reparar punto de acceso', '修复热点', 'ホットスポットを修復'),
+    'Tap Again to Restart iPad': (
+        'Touchez à nouveau pour redémarrer l’iPad',
+        'Toca otra vez para reiniciar el iPad',
+        '再次轻点以重新启动 iPad',
+        'もう一度タップしてiPadを再起動'),
 }

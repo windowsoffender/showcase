@@ -45,6 +45,8 @@
 "Disconnect" = "接続解除";
 "Stopping" = "停止中";
 "Wireless CarPlay" = "ワイヤレスCarPlay";
+"Tap Again to Restart iPad" = "もう一度タップしてiPadを再起動";
+"Fix Hotspot" = "ホットスポットを修復";
 "Choose iPhone" = "iPhoneを選択";
 "Bluetooth Hardware Not Supported" = "このBluetoothハードウェアには対応していません";
 "Bluetooth Setup Failed" = "Bluetoothの設定に失敗しました";
