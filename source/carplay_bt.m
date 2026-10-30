@@ -60,6 +60,10 @@ static char kWifiSSID[64]      = "RoadLink-CarPlay";
 static char kWifiPassword[64]  = "roadlink1234";
 static const uint8_t kWifiSecurityType = 2;   /* 0=None, 1=WEP, 2=WPA/WPA2 */
 #define BT_READY_PATH "/tmp/showcase_bt_ready"
+/* Showcase creates this once the access point and carplay_services are up.
+ * The iPhone joins the hotspot as soon as it gets the Wi-Fi details, and
+ * doesn't try again if it isn't there yet, so don't call it before. */
+#define NET_READY_PATH "/tmp/showcase_net_ready"
 #define BT_DOWN_PATH  "/tmp/showcase_bt_down"
 #define BT_ID_PATH    "/tmp/showcase_bt_id"
 
@@ -171,12 +175,16 @@ static uint8_t iap2_detect[] = { 0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10 };
 #define KNOWN_IPHONES_PATH "/var/mobile/Library/Showcase/iphones"
 #define SHOWCASE_IPHONES_NOTIFICATION "com.rostane.showcase.iphones"
 #define PAGE_RETRY_MS 10000
+/* Status 0x0B: the iPhone is connecting to us at the same moment. */
+#define PAGE_COLLISION_RETRY_MS 1000
 static uint8_t page_addr[6];            /* display order */
 static int page_known = 0, page_busy = 0, page_channel = 0, timer_armed = 0;
 static uint8_t peer_addr[6];            /* peer of the open channel, display order */
 static int have_peer = 0;
 static char peer_name[249];             /* from a remote name request, UTF-8 */
 static uint64_t page_timer[16];         /* opaque timer_source_t, zeroed */
+static uint64_t power_timer[16];        /* fallback for the power-on below */
+static int power_requested = 0;
 /* Service search pattern: the iPhone's iAP2 UUID 00000000-DECA-FADE-DECA-DEAFDECACAFE */
 static uint8_t iap2_device_pattern[] = {
     0x35, 0x11, 0x1C, 0x00, 0x00, 0x00, 0x00, 0xDE, 0xCA, 0xFA, 0xDE,
@@ -522,6 +530,18 @@ static int iphone_is_known(const uint8_t addr[6]) {
 
 static void page_iphone(void);
 
+/* Power on once BTstack says system Bluetooth is off (about 2s), or after 3s
+ * if that event never comes, which is what this used to always wait. */
+static void power_on(void) {
+    if (power_requested) return;
+    power_requested = 1;
+    run_loop_remove_timer(power_timer);
+    int power_rc = bt_send_cmd(&btstack_set_power_mode,1);
+    printf("[BT] btstack_set_power_mode rc=%d\n", power_rc);
+}
+
+static void power_timer_fired(void *timer) { power_on(); }
+
 static void page_timer_fired(void *timer) {
     timer_armed = 0;
     page_iphone();
@@ -538,6 +558,10 @@ static void schedule_page(uint32_t milliseconds) {
 
 static void page_iphone(void) {
     if (!page_known || active_cid || page_busy || bluetooth_handoff_requested) return;
+    if (access(NET_READY_PATH, F_OK) != 0) {
+        schedule_page(200);
+        return;
+    }
     page_busy = 1;
     page_channel = 0;
     printf("[PAGE] looking for the iPhone's iAP2 service\n");
@@ -1407,6 +1431,9 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
        pkt[0]==0x38) return;
 
     switch(pkt[0]) {
+    case 0x64:  /* BTSTACK_EVENT_SYSTEM_BLUETOOTH_ENABLED */
+        if(sz > 2 && pkt[2]==0) power_on();
+        break;
     case 0x60:
         if(pkt[2]==2) perform_bt_setup();
         break;
@@ -1512,8 +1539,10 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
             bt_send_cmd(&rfcomm_create_channel, page_addr, page_channel);
         } else {
             page_busy = 0;
-            printf("[PAGE] iPhone not reachable (status=0x%02X); retrying\n", sz >= 3 ? pkt[2] : 0xff);
-            schedule_page(PAGE_RETRY_MS);
+            uint8_t status = sz >= 3 ? pkt[2] : 0xff;
+            printf("[PAGE] iPhone not reachable (status=0x%02X); retrying\n", status);
+            /* 0x0B means it's right there, so a second, not ten. */
+            schedule_page(status == 0x0B ? PAGE_COLLISION_RETRY_MS : PAGE_RETRY_MS);
         }
         break;
     case 0x82:{
@@ -1598,9 +1627,9 @@ int main(int argc, char *argv[]) {
         bt_register_packet_handler(handler);
         int sysbt_rc = bt_send_cmd(&btstack_set_system_bluetooth_enabled,0);
         printf("[BT] btstack_set_system_bluetooth_enabled(0) rc=%d\n", sysbt_rc);
-        sleep(3);
-        int power_rc = bt_send_cmd(&btstack_set_power_mode,1);
-        printf("[BT] btstack_set_power_mode rc=%d\n", power_rc);
+        run_loop_set_timer_handler(power_timer, power_timer_fired);
+        run_loop_set_timer(power_timer, 3000);
+        run_loop_add_timer(power_timer);
         run_loop_execute();
     }
     return 0;

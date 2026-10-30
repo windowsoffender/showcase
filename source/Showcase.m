@@ -154,6 +154,10 @@ static NSString *L(NSString *english) {
 #define BT_PROGRESS_AUTHORIZED  0x02ULL
 #define BT_PROGRESS_IDENTIFIED  0x04ULL
 #define BT_PROGRESS_WIFI_SENT   0x08ULL
+/* Ignition (the car power tweak) asks Showcase to stop and quit when the car
+ * turns off, and waits for the answer. */
+#define IGNITION_STOP_NOTIFICATION    "com.ayman.ignition.showcase-stop"
+#define IGNITION_STOPPED_NOTIFICATION "com.ayman.ignition.showcase-stopped"
 static FILE *g_logfile = NULL;
 
 static uint64_t monotonic_nanos_now(void) {
@@ -215,6 +219,8 @@ static void sc_open_url(NSURL *url) {
 #define SOCK_PATH         "/tmp/ipadplay.sock"   /* IPC socket — kept for compat with carplay_services */
 #define BLUETOOTHD_PLIST  "/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"
 #define BT_READY_PATH     "/tmp/showcase_bt_ready"
+/* carplay_bt waits for this before calling the iPhone (see carplay_bt.m). */
+#define NET_READY_PATH    "/tmp/showcase_net_ready"
 #define BLUETOOL_PLIST    "/System/Library/LaunchDaemons/com.apple.BlueTool.plist"
 #ifdef SHOWCASE_ROOTLESS
 #define JB_PREFIX         "/var/jb"
@@ -2006,7 +2012,6 @@ static void signal_processes_named(const char *name, int sig, pid_t preservedPid
     free(procs);
 }
 
-#ifdef SHOWCASE_TAURINE
 static BOOL process_named_running(const char *name) {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t len = 0;
@@ -2022,7 +2027,6 @@ static BOOL process_named_running(const char *name) {
     free(procs);
     return found;
 }
-#endif
 
 #if !defined(SHOWCASE_TAURINE) && !defined(SHOWCASE_ROOTLESS)
 /* Taurine marks its install at the root and keeps jailbreakd in /taurine. */
@@ -3503,6 +3507,8 @@ static BOOL showcase_open_app(NSString *bundleID) {
  * reject RSN, so every later 4-way handshake times out.  Set only on the
  * session-drop path; the Stop button leaves it NO so the AP really goes away. */
 @property (nonatomic, assign) BOOL keepHotspotOnStop;
+/* The car turned off (Ignition): quit once the stop is done. */
+@property (nonatomic, assign) BOOL quitAfterStop;
 /* Fix Hotspot was tapped once; the next tap restarts the iPad. */
 @property (nonatomic, assign) BOOL confirmingFix;
 
@@ -3537,6 +3543,10 @@ static BOOL showcase_open_app(NSString *bundleID) {
 @property (nonatomic, assign) int listenFd;
 @property (nonatomic, assign) int clientFd;
 @property (nonatomic, strong) dispatch_queue_t bgQueue;
+/* iOS 8 builds its access point here, so Bluetooth setup on bgQueue runs
+ * alongside it instead of waiting about 9s behind it. */
+@property (nonatomic, strong) dispatch_queue_t apQueue;
+@property (nonatomic, assign) BOOL btStartedEarly;
 @property (nonatomic, strong) dispatch_queue_t videoQueue;
 
 /* BAA preheater and local signing broker */
@@ -3580,6 +3590,7 @@ static BOOL showcase_open_app(NSString *bundleID) {
     didFinishLaunchingWithOptions:(NSDictionary *)opts {
 
     self.bgQueue = dispatch_queue_create("com.reng.showcase.bg", DISPATCH_QUEUE_SERIAL);
+    self.apQueue = dispatch_queue_create("com.reng.showcase.ap", DISPATCH_QUEUE_SERIAL);
     self.videoQueue = dispatch_queue_create(
         "com.reng.showcase.video", DISPATCH_QUEUE_SERIAL);
     dispatch_set_target_queue(self.videoQueue,
@@ -3680,7 +3691,45 @@ static BOOL showcase_open_app(NSString *bundleID) {
     int networkToken = 0;
     notify_register_dispatch("com.apple.system.config.network_change", &networkToken,
                              dispatch_get_main_queue(), ^(int token) { [self networkChanged]; });
+    int ignitionToken = 0;
+    notify_register_dispatch(IGNITION_STOP_NOTIFICATION, &ignitionToken,
+                             dispatch_get_main_queue(), ^(int token) { [self ignitionStop]; });
     return YES;
+}
+
+/* The car turned off: stop like the Stop button (hotspot off, Bluetooth back
+ * to the system), then quit so the next launch starts CarPlay on its own. */
+- (void)ignitionStop {
+    ip_log("[IGNITION] stop requested in state %ld", (long)self.state);
+    self.quitAfterStop = YES;
+    self.keepHotspotOnStop = NO;
+    self.restartAfterStop = NO;
+    if (self.state == StateIdle) [self quitForIgnition];
+    else if (self.state != StateStopping) [self stopFlow];
+}
+
+- (void)quitForIgnition {
+    /* A stop already running for a session drop keeps the AP up for the
+     * rebuild. Nothing rebuilds it now, and airplane mode doesn't take it down. */
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:HOTSPOT_OWNED_KEY]) {
+        showcase_set_hotspot_discovery(NO);
+        showcase_set_hotspot(NO);
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:HOTSPOT_OWNED_KEY];
+        ip_log("[HOTSPOT] turned off the hotspot Showcase started");
+    }
+    /* On iOS 8 bluetoothd can't be loaded again once Showcase has unloaded
+     * it, so airplane mode can't switch the chip off. Left on, it keeps a
+     * link to the iPhone all night, and the iPhone then refuses the next
+     * session for up to 20s (status 0x0B). */
+    if (showcase_is_ios8()) {
+        char *offArgv[] = { (char *)"sh", (char *)"-c",
+            (char *)"printf 'power off\\nquit\\n' | /usr/sbin/BlueTool", NULL };
+        run_blocking("/bin/sh", offArgv);
+        ip_log("[BT] chip powered off");
+    }
+    ip_log("[IGNITION] stopped, quitting");
+    notify_post(IGNITION_STOPPED_NOTIFICATION);
+    exit(0);
 }
 
 - (void)networkChanged {
@@ -4712,7 +4761,10 @@ static pid_t reusable_baa_broker(void) {
     self.bluetoothHandedOff = NO;
     [self resetConnectProgress];
     if ([[NSUserDefaults standardUserDefaults] boolForKey:DEDICATED_RADIO_KEY]) {
-        dispatch_async(self.bgQueue, ^{ showcase_hold_other_wifi(); });
+        /* Same queue as the access point, so it's off the joined network
+         * before the AP starts its settle wait. */
+        dispatch_async(showcase_is_ios8() ? self.apQueue : self.bgQueue,
+                       ^{ showcase_hold_other_wifi(); });
     }
     [[NSUserDefaults standardUserDefaults] setBool:NO forKey:HOTSPOT_OWNED_KEY];
     self.hotspotManual = NO;
@@ -4720,7 +4772,15 @@ static pid_t reusable_baa_broker(void) {
     [self.apPollTimer invalidate];
     self.apPollTimer = nil;
     [self transitionTo:StateAwaitingAP];
+    unlink(NET_READY_PATH);
+    self.btStartedEarly = NO;
     [self startHotspotAttempt];
+    /* Nothing in the Bluetooth setup needs the access point; only the
+     * services helper, which binds ap1, waits for it (bgPrepareBT). */
+    if (showcase_is_ios8()) {
+        self.btStartedEarly = YES;
+        dispatch_async(self.bgQueue, ^{ [self bgPrepareBT]; });
+    }
 }
 
 /* ─── Hotspot automation ───────────────────────────────────── */
@@ -4730,7 +4790,7 @@ static pid_t reusable_baa_broker(void) {
  * After that the user turns the hotspot on in Settings. */
 - (void)startHotspotAttempt {
     NSInteger attempt = self.hotspotAttempt;
-    dispatch_async(self.bgQueue, ^{
+    dispatch_async(showcase_is_ios8() ? self.apQueue : self.bgQueue, ^{
         if (self.state != StateAwaitingAP) return;
         int state = showcase_hotspot_state();
         if (state < 0) {
@@ -4877,8 +4937,18 @@ static pid_t reusable_baa_broker(void) {
         [self.apPollTimer invalidate]; self.apPollTimer = nil;
         [self.hotspotWatchdog invalidate]; self.hotspotWatchdog = nil;
         [self transitionTo:StatePreparingBT];
-        dispatch_async(self.bgQueue, ^{ [self bgPrepareBT]; });
+        if (!self.btStartedEarly) dispatch_async(self.bgQueue, ^{ [self bgPrepareBT]; });
     }
+}
+
+/* Bluetooth started alongside the access point and carplay_services binds
+ * ap1, so wait here until pollAP has seen it come up. A stop or a failure
+ * moves the state on and ends the wait. */
+- (BOOL)waitForAccessPoint {
+    if (self.state == StateAwaitingAP)
+        ip_log("[BT] ready before the access point; waiting for it");
+    while (self.state == StateAwaitingAP) usleep(100000);
+    return self.state == StatePreparingBT;
 }
 
 - (void)bgPrepareBT {
@@ -4986,7 +5056,12 @@ static pid_t reusable_baa_broker(void) {
     rc = run_blocking(launchctl, unloadBlueToolArgv);
     if (rc != 0) ip_log("  WARNING: BlueTool unload returned %d", rc);
 #endif
-    sleep(2);
+    /* The UART is free once they've exited, usually well before the 2s this
+     * used to sleep. */
+    for (int i = 0; i < 40 && (process_named_running("bluetoothd") ||
+                               process_named_running("BlueTool")); i++)
+        usleep(50000);
+    ip_log("[BT] system Bluetooth released");
 
     /* 2. Start bundled BTstack through launchd so the advertised socket exists. */
     char *unloadBTstackArgv[] = { (char*)"launchctl", (char*)"unload",
@@ -5032,13 +5107,16 @@ static pid_t reusable_baa_broker(void) {
                              unsupported:NO];
         return;
     }
-    if (!wait_for_pid_alive(self.carplayBtPid, 8, "carplay_bt")) {
+    /* Ready takes about 6s. This used to sit through an 8s survival check
+     * first; an exit before ready is still that same failure. */
+    BOOL btReady = wait_for_bt_ready_or_exit(self.carplayBtPid, 8 + BT_READY_SECONDS);
+    if (!btReady && !pid_alive(self.carplayBtPid)) {
         [self failBluetoothWithReason:
             @"The Bluetooth helper exited during setup."
                              unsupported:YES];
         return;
     }
-    if (!wait_for_bt_ready_or_exit(self.carplayBtPid, BT_READY_SECONDS)) {
+    if (!btReady) {
         /* On some rootless boots BlueTool releases the controller after its
          * launchd job has already exited. BTstack then accepts a client and
          * its power command, but emits no HCI events. A complete daemon/client
@@ -5089,6 +5167,7 @@ static pid_t reusable_baa_broker(void) {
         }
     }
 
+    if (self.btStartedEarly && ![self waitForAccessPoint]) return;
     [self transitionTo:StatePreparingNet];
     [self bgPrepareNet];
 }
@@ -5249,6 +5328,10 @@ static pid_t reusable_baa_broker(void) {
     self.carplayServicesPid = spawn_daemon(
         [svcPath UTF8String], svcArgv, LOG_DIR "/carplay_services.log");
     if (self.carplayServicesPid <= 0) { [self failWith:@"carplay_services failed to start"]; return; }
+    /* The iPhone takes a few seconds from the call to joining the hotspot,
+     * the same head start services had when it was called at spawn. */
+    int netReady = open(NET_READY_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (netReady >= 0) close(netReady);
     if (!wait_for_pid_alive(self.carplayServicesPid, 4, "carplay_services")) {
         [self failWith:@"carplay_services exited during setup"];
         return;
@@ -5351,6 +5434,9 @@ static pid_t reusable_baa_broker(void) {
         } else {
             ip_log("WARNING: launchctl not found while restoring bluetoothd");
         }
+        /* An access point still being built on apQueue would race the
+         * teardown below. */
+        dispatch_sync(self.apQueue, ^{});
         if ([[NSUserDefaults standardUserDefaults] boolForKey:HOTSPOT_OWNED_KEY]) {
             showcase_set_hotspot_discovery(NO);
             if (showcase_is_ios8() && keepAP && ios8_ap_is_up()) {
@@ -5376,6 +5462,7 @@ static pid_t reusable_baa_broker(void) {
 
         [self transitionTo:StateIdle];
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.quitAfterStop) { [self quitForIgnition]; return; }
             [self presentPendingBluetoothCompatibilityError];
             if (restart && self.state == StateIdle && self.baaReady &&
                 !self.vc.presentedViewController) [self startFlow];
