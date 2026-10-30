@@ -99,6 +99,8 @@
 "No iPhones yet. Start CarPlay, then on your iPhone go to Settings › General › CarPlay and pick %@." = "まだiPhoneがありません。CarPlayを開始してから、iPhoneで「設定 › 一般 › CarPlay」を開き、「%@」を選択してください。";
 "Pair a New iPhone" = "新しいiPhoneをペアリング";
 "Showcase waits for the new iPhone. On it go to Settings › General › CarPlay and pick %@." = "Showcaseは新しいiPhoneを待ちます。そのiPhoneで「設定 › 一般 › CarPlay」を開き、「%@」を選択してください。";
+"Icon in CarPlay" = "CarPlayのアイコン";
+"Your iPhone shows the new icon the next time CarPlay connects." = "次にCarPlayが接続したときにiPhoneに新しいアイコンが表示されます。";
 "Use This Car" = "この車を使用";
 "Tap Again to Delete" = "もう一度タップして削除";
 "Delete Car" = "車を削除";

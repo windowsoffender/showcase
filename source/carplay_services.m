@@ -147,6 +147,9 @@ static bool g_right_hand_drive = false;
 static char g_forced_ifname[IFNAMSIZ] = {0};
 /* Ping the phone so it never dozes; see start_peer_keepalive. */
 static bool g_keep_peer_awake = false;
+/* The car's icon in CarPlay: <prefix>-104.png and <prefix>-120.png. Empty, or
+ * a missing file, falls back to the Showcase icon. */
+static char g_icon_prefix[PATH_MAX] = {0};
 
 static void parse_args(int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
@@ -181,6 +184,8 @@ static void parse_args(int argc, char *argv[]) {
             snprintf(g_forced_ifname, sizeof(g_forced_ifname), "%s", argv[++i]);
         } else if (!strcmp(argv[i], "--keep-peer-awake")) {
             g_keep_peer_awake = true;
+        } else if (!strcmp(argv[i], "--icon") && i + 1 < argc) {
+            snprintf(g_icon_prefix, sizeof(g_icon_prefix), "%s", argv[++i]);
         } else if (!strcmp(argv[i], "--baa-broker")) {
             g_baa_broker_mode = true;
         }
@@ -991,7 +996,10 @@ static void handle_info(int sock, const HTTPReq *r) {
          * already a finished app icon and must not be composited as a raw
          * vehicle glyph.
          */
+        NSString *iconPrefix = g_icon_prefix[0]
+            ? [NSString stringWithUTF8String:g_icon_prefix] : nil;
         NSArray<NSString *> *oemIconPaths = @[
+            iconPrefix ? [iconPrefix stringByAppendingString:@"-104.png"] : @"",
             [[NSBundle mainBundle] pathForResource:@"Icon-OEM-104"
                                             ofType:@"png"] ?: @"",
             @"/Applications/Showcase.app/Icon-OEM-104.png",
@@ -1016,6 +1024,7 @@ static void handle_info(int sock, const HTTPReq *r) {
             printf("[AP] WARN: OEM vehicle icon unavailable\n");
         }
         NSArray<NSString *> *oemRenderedIconPaths = @[
+            iconPrefix ? [iconPrefix stringByAppendingString:@"-120.png"] : @"",
             [[NSBundle mainBundle] pathForResource:@"Icon-OEM-120"
                                             ofType:@"png"] ?: @"",
             @"/Applications/Showcase.app/Icon-OEM-120.png",

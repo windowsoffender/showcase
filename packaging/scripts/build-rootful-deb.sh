@@ -168,6 +168,8 @@ cp "$REPO_ROOT/icon/generated/Icon-OEM-104.png" \
    "$WORK/rootfs/Applications/Showcase.app/Icon-OEM-104.png"
 cp "$REPO_ROOT/icon/generated/Icon-OEM-120.png" \
    "$WORK/rootfs/Applications/Showcase.app/Icon-OEM-120.png"
+rm -rf "$WORK/rootfs/Applications/Showcase.app/CarIcons"
+cp -R "$REPO_ROOT/icon/generated/cars" "$WORK/rootfs/Applications/Showcase.app/CarIcons"
 
 fill_version "$CONTROL" > "$WORK/rootfs/DEBIAN/control"
 cp "$CONTROL_DIR/postinst" "$WORK/rootfs/DEBIAN/postinst"

@@ -191,6 +191,8 @@ cp "$BUILD/CarDisplaySim" "$APP/CarDisplaySim"
 cp "$BUILD/CarPlay Simulator" "$APP/CarPlay Simulator"
 cp "$PAYLOAD/Info.plist" "$APP/Info.plist"
 cp "$PAYLOAD/icons/"*.png "$APP/"
+rm -rf "$APP/CarIcons"
+cp -R "$PAYLOAD/icons/cars" "$APP/CarIcons"
 cp "$BUILD/BTdaemon" "$ROOTFS/var/jb/usr/bin/BTdaemon"
 cp "$PAYLOAD/libBTstack.dylib" "$ROOTFS/var/jb/usr/lib/libBTstack.dylib"
 cp "$PAYLOAD/ch.ringwald.BTstack.plist" \

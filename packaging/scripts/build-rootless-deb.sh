@@ -220,6 +220,8 @@ cp "$REPO_ROOT/source/ent_bt.xml" "$WORK/rootfs/var/jb/usr/share/showcase/ent_bt
 cp "$REPO_ROOT/source/ent_svc.xml" "$WORK/rootfs/var/jb/usr/share/showcase/ent_svc.xml"
 cp "$REPO_ROOT/source/ent_btdaemon.xml" "$WORK/rootfs/var/jb/usr/share/showcase/ent_btdaemon.xml"
 cp "$REPO_ROOT/icon/generated/"*.png "$WORK/rootfs/var/jb/Applications/Showcase.app/"
+rm -rf "$WORK/rootfs/var/jb/Applications/Showcase.app/CarIcons"
+cp -R "$REPO_ROOT/icon/generated/cars" "$WORK/rootfs/var/jb/Applications/Showcase.app/CarIcons"
 rm -rf "$WORK/rootfs/var/jb/Applications/Showcase.app/"*.lproj
 cp -R "$REPO_ROOT/source/Localizations/"*.lproj "$WORK/rootfs/var/jb/Applications/Showcase.app/"
 if [ ! -x "$BTSTACK_SOURCE_BUILD" ]; then
@@ -275,6 +277,8 @@ as_root chmod 0755 . var var/jb var/jb/Applications var/jb/Applications/Showcase
 as_root chmod 0644 var/jb/Applications/Showcase.app/Info.plist var/jb/Applications/Showcase.app/Icon*.png
 as_root chmod 0755 var/jb/Applications/Showcase.app/*.lproj
 as_root chmod 0644 var/jb/Applications/Showcase.app/*.lproj/*
+as_root chmod 0755 var/jb/Applications/Showcase.app/CarIcons
+as_root chmod 0644 var/jb/Applications/Showcase.app/CarIcons/*
 as_root chmod 0644 var/jb/usr/share/showcase/ent_app.xml var/jb/usr/share/showcase/ent_bt.xml var/jb/usr/share/showcase/ent_svc.xml var/jb/usr/share/showcase/ent_btdaemon.xml
 as_root chmod 4755 var/jb/Applications/Showcase.app/Showcase var/jb/Applications/Showcase.app/CarDisplaySim 'var/jb/Applications/Showcase.app/CarPlay Simulator'
 as_root chmod 0755 var/jb/usr/bin/BTdaemon var/jb/usr/lib/libBTstack.dylib

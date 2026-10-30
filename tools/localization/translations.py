@@ -366,4 +366,10 @@ T = {
         'Showcase espera al iPhone nuevo. En él, ve a Ajustes › General › CarPlay y elige %@.',
         'Showcase 会等待新的 iPhone。在新 iPhone 上前往“设置 › 通用 › CarPlay 车载”并选择“%@”。',
         'Showcaseは新しいiPhoneを待ちます。そのiPhoneで「設定 › 一般 › CarPlay」を開き、「%@」を選択してください。'),
+    'Icon in CarPlay': ('Icône dans CarPlay', 'Icono en CarPlay', 'CarPlay 中的图标', 'CarPlayのアイコン'),
+    'Your iPhone shows the new icon the next time CarPlay connects.': (
+        'Votre iPhone affichera la nouvelle icône à la prochaine connexion de CarPlay.',
+        'Tu iPhone mostrará el icono nuevo la próxima vez que se conecte CarPlay.',
+        'iPhone 会在下次连接 CarPlay 时显示新图标。',
+        '次にCarPlayが接続したときにiPhoneに新しいアイコンが表示されます。'),
 }

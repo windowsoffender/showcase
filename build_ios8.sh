@@ -5,9 +5,9 @@
 #   ./build_ios8.sh            build into build/ios8/
 #   ./build_ios8.sh install    build, then replace the binaries on the device
 #
-# Install only swaps the four binaries. Info.plist, icons, languages and the
-# mfi/ identity already in /Applications/Showcase.app stay as they are, and the
-# old binaries are kept in /var/root/showcase-backup/.
+# Install swaps the four binaries and the car icons. Info.plist, app icons,
+# languages and the mfi/ identity already in /Applications/Showcase.app stay as
+# they are, and the old binaries are kept in /var/root/showcase-backup/.
 #
 # Needs: theos at $THEOS (default ~/theos) with iPhoneOS10.3.sdk, ldid,
 # sshpass, and `iproxy 2222 22` running for install.
@@ -99,6 +99,9 @@ ssh_cmd "rm -rf /tmp/showcase-new && mkdir -p /tmp/showcase-new"
 sshpass -p "$IPAD_PASS" scp "${SSHOPTS[@]}" -O -P "$IPAD_PORT" \
     "$OUT/Showcase" "$OUT/carplay_bt" "$OUT/carplay_services" "$OUT/dhcpd_mini" \
     "$IPAD_USER@$IPAD_HOST:/tmp/showcase-new/"
+ssh_cmd "rm -rf /tmp/CarIcons"
+sshpass -p "$IPAD_PASS" scp "${SSHOPTS[@]}" -O -r -P "$IPAD_PORT" \
+    "$DIR/icon/generated/cars" "$IPAD_USER@$IPAD_HOST:/tmp/CarIcons"
 ssh_cmd "
 set -e
 killall Showcase carplay_services carplay_bt 2>/dev/null || true
@@ -114,6 +117,7 @@ for b in Showcase carplay_bt carplay_services dhcpd_mini; do
     mv -f $APP/.\$b.new $APP/\$b
 done
 rm -rf /tmp/showcase-new
+rm -rf $APP/CarIcons && mv /tmp/CarIcons $APP/CarIcons
 ls -la $APP | grep -E 'Showcase|carplay|dhcpd'
 "
 echo "Installed. Old binaries are in /var/root/showcase-backup/"

@@ -99,6 +99,8 @@
 "No iPhones yet. Start CarPlay, then on your iPhone go to Settings › General › CarPlay and pick %@." = "还没有 iPhone。启动 CarPlay，然后在 iPhone 上前往“设置 › 通用 › CarPlay 车载”并选择“%@”。";
 "Pair a New iPhone" = "配对新的 iPhone";
 "Showcase waits for the new iPhone. On it go to Settings › General › CarPlay and pick %@." = "Showcase 会等待新的 iPhone。在新 iPhone 上前往“设置 › 通用 › CarPlay 车载”并选择“%@”。";
+"Icon in CarPlay" = "CarPlay 中的图标";
+"Your iPhone shows the new icon the next time CarPlay connects." = "iPhone 会在下次连接 CarPlay 时显示新图标。";
 "Use This Car" = "使用此车辆";
 "Tap Again to Delete" = "再次轻点以删除";
 "Delete Car" = "删除车辆";

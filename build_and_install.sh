@@ -90,7 +90,8 @@ scp_cmd "$SRC/Showcase.m" \
         /tmp/showcase-crypto-vendor.tar \
         "$ICON"/*.png \
         "$IPAD_USER@$IPAD_HOST:/tmp/"
-ssh_cmd "cd /tmp && tar -xf showcase-crypto-vendor.tar"
+ssh_cmd "cd /tmp && tar -xf showcase-crypto-vendor.tar && rm -rf /tmp/CarIcons"
+scp_cmd -r "$ICON/cars" "$IPAD_USER@$IPAD_HOST:/tmp/CarIcons"
 
 BTSTACK_LINK="/usr/lib/libBTstack.dylib"
 if [ -f "$BTSTACK_DYLIB" ]; then
@@ -154,6 +155,7 @@ cp /tmp/carplay_services \$STAGE/carplay_services
 cp /tmp/Info.plist       \$STAGE/Info.plist
 cp /tmp/Icon*.png        \$STAGE/
 cp -R /tmp/Localizations/*.lproj \$STAGE/
+rm -rf \$STAGE/CarIcons && cp -R /tmp/CarIcons \$STAGE/CarIcons
 chmod 0755 \$STAGE/*.lproj
 chmod 0644 \$STAGE/*.lproj/*
 

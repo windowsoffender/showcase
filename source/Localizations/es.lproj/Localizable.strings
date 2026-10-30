@@ -99,6 +99,8 @@
 "No iPhones yet. Start CarPlay, then on your iPhone go to Settings › General › CarPlay and pick %@." = "Todavía no hay ningún iPhone. Inicia CarPlay y, en tu iPhone, ve a Ajustes › General › CarPlay y elige %@.";
 "Pair a New iPhone" = "Enlazar un iPhone nuevo";
 "Showcase waits for the new iPhone. On it go to Settings › General › CarPlay and pick %@." = "Showcase espera al iPhone nuevo. En él, ve a Ajustes › General › CarPlay y elige %@.";
+"Icon in CarPlay" = "Icono en CarPlay";
+"Your iPhone shows the new icon the next time CarPlay connects." = "Tu iPhone mostrará el icono nuevo la próxima vez que se conecte CarPlay.";
 "Use This Car" = "Usar este vehículo";
 "Tap Again to Delete" = "Toca otra vez para eliminar";
 "Delete Car" = "Eliminar vehículo";

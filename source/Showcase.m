@@ -2037,18 +2037,65 @@ static void reap_stale_helpers(pid_t preservedPid) {
 
 @interface Car : NSObject
 @property (nonatomic, copy) NSString *name;
+@property (nonatomic, copy) NSString *icon;   /* brand in CarIcons; nil is the Showcase icon */
 - (NSDictionary *)toDict;
 + (Car *)fromDict:(NSDictionary *)d;
 @end
 
 @implementation Car
-- (NSDictionary *)toDict { return @{ @"name": self.name ?: @"" }; }
+- (NSDictionary *)toDict {
+    if (!self.icon.length) return @{ @"name": self.name ?: @"" };
+    return @{ @"name": self.name ?: @"", @"icon": self.icon };
+}
 + (Car *)fromDict:(NSDictionary *)d {
     Car *c = [[Car alloc] init];
     c.name = d[@"name"] ?: @"";
+    NSString *icon = d[@"icon"];
+    c.icon = [icon isKindOfClass:[NSString class]] && icon.length ? icon : nil;
     return c;
 }
 @end
+
+/* Car brand icons, rendered by tools/car-icons/generate.py into CarIcons/:
+ * <brand>-104.png and -120.png for the iPhone, -240.png for these screens. */
+static NSString *showcase_car_icons_dir(void) {
+    return [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"CarIcons"];
+}
+
+/* @[brand, name] in picker order. */
+static NSArray<NSArray<NSString *> *> *showcase_car_brands(void) {
+    static NSArray<NSArray<NSString *> *> *brands;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray *list = [NSMutableArray array];
+        NSString *text = [NSString stringWithContentsOfFile:
+            [showcase_car_icons_dir() stringByAppendingPathComponent:@"brands.txt"]
+            encoding:NSUTF8StringEncoding error:NULL];
+        for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+            NSArray<NSString *> *parts = [line componentsSeparatedByString:@"\t"];
+            if (parts.count == 2 && parts[0].length) [list addObject:parts];
+        }
+        brands = list;
+    });
+    return brands;
+}
+
+/* What carplay_services takes with --icon, or nil when the brand's files are
+ * missing and the Showcase icon should be used. */
+static NSString *showcase_car_icon_prefix(NSString *brand) {
+    if (!brand.length) return nil;
+    NSString *prefix = [showcase_car_icons_dir() stringByAppendingPathComponent:brand];
+    return [[NSFileManager defaultManager] fileExistsAtPath:
+        [prefix stringByAppendingString:@"-120.png"]] ? prefix : nil;
+}
+
+static UIImage *showcase_car_icon_image(NSString *brand) {
+    NSString *prefix = showcase_car_icon_prefix(brand);
+    NSData *data = prefix ? [NSData dataWithContentsOfFile:
+        [prefix stringByAppendingString:@"-240.png"]] : nil;
+    UIImage *image = data ? [UIImage imageWithData:data scale:2] : nil;
+    return image ?: [UIImage imageNamed:@"Icon-1024"] ?: [UIImage imageNamed:@"Icon-76"];
+}
 
 /* ─── Validation ───────────────────────────────────────────────
  * iOS 26 rejects auto-joining hotspots whose SSID:
@@ -4150,6 +4197,7 @@ static pid_t reusable_baa_broker(void) {
 
     Car *sel = self.cars.selected;
     NSString *carName = sel.name.length ? sel.name : L(@"your car");
+    self.heroView.image = showcase_car_icon_image(sel.icon);
     NSString *phoneAddress = showcase_selected_iphone();
     NSString *phoneName = phoneAddress ? showcase_iphone_name(phoneAddress) : nil;
     NSString *headline = nil, *hint = nil, *primary = nil, *secondary = nil;
@@ -4425,6 +4473,12 @@ static pid_t reusable_baa_broker(void) {
             else if ([action hasPrefix:@"chrome"]) [self showChrome];
             else if ([action hasPrefix:@"pair"]) [self chooseIphone:nil];
             else if ([action hasPrefix:@"choose:"]) [self chooseIphone:[action substringFromIndex:7]];
+            else if ([action hasPrefix:@"icon:"]) {
+                NSString *icon = [action substringFromIndex:5];
+                self.cars.selected.icon = icon.length ? icon : nil;
+                [self.cars save];
+                [self renderState];
+            }
             snapshot();
         }
         else if (self.vc.presentedViewController)
@@ -4999,13 +5053,18 @@ static pid_t reusable_baa_broker(void) {
         (char*)"--screen-rcvbuf", receiveBufferBuf,
         (char*)"--audio", (char*)(receiverAudio ? "receiver" : "sender"),
         (char*)"--iface", (char*)carplayInterface,
-        NULL, NULL,   /* optional flags, filled in below */
+        NULL, NULL, NULL, NULL,   /* optional flags, filled in below */
         NULL
     };
-    size_t optionalFlag = sizeof(svcArgv) / sizeof(svcArgv[0]) - 3;
+    size_t optionalFlag = sizeof(svcArgv) / sizeof(svcArgv[0]) - 5;
     /* On iOS 8 the phone must not doze; see start_peer_keepalive. */
     if (showcase_is_ios8()) svcArgv[optionalFlag++] = (char*)"--keep-peer-awake";
     if (rightHandDrive) svcArgv[optionalFlag++] = (char*)"--right-hand-drive";
+    NSString *iconPrefix = showcase_car_icon_prefix(self.cars.selected.icon);
+    if (iconPrefix) {
+        svcArgv[optionalFlag++] = (char*)"--icon";
+        svcArgv[optionalFlag++] = (char*)iconPrefix.fileSystemRepresentation;
+    }
     /*
      * The service log is the only record of encrypted RTSP negotiation and
      * transport arrival. Keep it for every run; spawn_daemon truncates the
@@ -6682,6 +6741,7 @@ static UIEdgeInsets showcase_safe_insets(UIView *view) {
 @property (nonatomic, assign) BOOL passwordVisible;
 @property (nonatomic, weak) SoundRouteView *soundRoute;
 @property (nonatomic, copy) NSString *draftCarName;
+@property (nonatomic, copy) NSString *draftIcon;     /* picked brand; @"" is the Showcase icon */
 @property (nonatomic, copy) NSString *draftSSID;
 @property (nonatomic, copy) NSString *draftPassword;
 @property (nonatomic, assign) CGFloat fieldTitleWidth;
@@ -6767,6 +6827,7 @@ static BOOL g_settings_hardware_loading = NO;
 
 - (void)clearDrafts {
     self.draftCarName = nil;
+    self.draftIcon = nil;
     self.draftSSID = nil;
     self.draftPassword = nil;
     self.carNameField = nil;
@@ -7282,7 +7343,12 @@ static BOOL g_settings_hardware_loading = NO;
                 [app renderState];
                 [weakSelf render];
             };
-            [row addSubview:[self rowTitle:car.name frame:CGRectMake(16, 0, w - 130, 52)]];
+            UIImageView *icon = [[UIImageView alloc] initWithImage:showcase_car_icon_image(car.icon)];
+            icon.frame = CGRectMake(14, 10, 32, 32);
+            icon.layer.cornerRadius = 32 * 0.2237;
+            icon.layer.masksToBounds = YES;
+            [row addSubview:icon];
+            [row addSubview:[self rowTitle:car.name frame:CGRectMake(58, 0, w - 172, 52)]];
             if (isSelected) {
                 UIView *check = showcase_check_badge(22, [UIColor whiteColor], [UIColor blackColor]);
                 check.frame = CGRectMake(w - 104, 15, 22, 22);
@@ -7432,6 +7498,16 @@ static BOOL g_settings_hardware_loading = NO;
     [self showPageMessage:b];
     [self placePill:[self pillButton:L(@"Save") action:@selector(saveCar) width:w] builder:b];
 
+    [b labelText:L(@"Icon in CarPlay") font:[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]
+           alpha:0.5 inset:16 gapAfter:8 color:nil];
+    NSString *icon = self.draftIcon ?: car.icon ?: @"";
+    [b card:^(SettingsCard *card) {
+        UIView *grid = [self iconGridWithWidth:w selected:icon];
+        [card addRow:grid height:grid.bounds.size.height];
+    }];
+    [b message:L(@"Your iPhone shows the new icon the next time CarPlay connects.")
+         color:[UIColor colorWithWhite:1 alpha:0.5]];
+
     if (car && car != app.cars.selected) {
         [b card:^(SettingsCard *card) {
             [card addRow:[self actionRow:L(@"Use This Car") color:nil width:w enabled:YES action:^{
@@ -7460,6 +7536,56 @@ static BOOL g_settings_hardware_loading = NO;
     }
 }
 
+/* Every brand icon with its name under it, the Showcase icon first. */
+- (UIView *)iconGridWithWidth:(CGFloat)w selected:(NSString *)selected {
+    NSMutableArray<NSArray<NSString *> *> *choices =
+        [NSMutableArray arrayWithObject:@[@"", @APP_NAME]];
+    [choices addObjectsFromArray:showcase_car_brands()];
+    BOOL phone = UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPhone;
+    CGFloat side = phone ? 48 : 56, cellH = side + 30, pad = 12;
+    NSInteger columns = MAX(3, (NSInteger)floor((w - pad * 2) / (side + 22)));
+    CGFloat cellW = floor((w - pad * 2) / columns);
+    NSInteger rows = (choices.count + columns - 1) / columns;
+    UIView *grid = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, pad * 2 + rows * cellH)];
+    for (NSUInteger i = 0; i < choices.count; i++) {
+        NSString *brand = choices[i][0];
+        BOOL picked = [brand isEqualToString:selected];
+        SettingsRow *cell = [[SettingsRow alloc] initWithFrame:CGRectMake(
+            pad + (i % columns) * cellW, pad + (i / columns) * cellH, cellW, cellH)];
+        __weak SettingsViewController *weakSelf = self;
+        cell.action = ^{
+            weakSelf.draftIcon = brand;
+            [weakSelf render];
+        };
+        cell.accessibilityLabel = choices[i][1];
+        if (picked) cell.accessibilityTraits |= UIAccessibilityTraitSelected;
+        UIImageView *image = [[UIImageView alloc] initWithImage:showcase_car_icon_image(brand)];
+        image.frame = CGRectMake(floor((cellW - side) / 2.0), 4, side, side);
+        image.layer.cornerRadius = side * 0.2237;
+        image.layer.masksToBounds = YES;
+        image.userInteractionEnabled = NO;
+        [cell addSubview:image];
+        if (picked) {
+            UIView *ring = [[UIView alloc] initWithFrame:CGRectInset(image.frame, -4, -4)];
+            ring.layer.cornerRadius = (side + 8) * 0.2237;
+            ring.layer.borderWidth = 2;
+            ring.layer.borderColor = [UIColor whiteColor].CGColor;
+            ring.userInteractionEnabled = NO;
+            [cell addSubview:ring];
+        }
+        UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(2, side + 10, cellW - 4, 16)];
+        name.text = choices[i][1];
+        name.textAlignment = NSTextAlignmentCenter;
+        name.font = [UIFont systemFontOfSize:12 weight:picked ? UIFontWeightSemibold : UIFontWeightRegular];
+        name.textColor = [UIColor colorWithWhite:1 alpha:picked ? 1 : 0.6];
+        name.adjustsFontSizeToFitWidth = YES;
+        name.minimumScaleFactor = 0.8;
+        [cell addSubview:name];
+        [grid addSubview:cell];
+    }
+    return grid;
+}
+
 - (void)saveCar {
     AppDelegate *app = self.appDelegate;
     NSString *name = [self.carNameField.text stringByTrimmingCharactersInSet:
@@ -7479,14 +7605,18 @@ static BOOL g_settings_hardware_loading = NO;
     }
     if (error) { [self setMessage:error error:YES]; return; }
     [self.view endEditing:YES];
+    NSString *icon = self.draftIcon ? (self.draftIcon.length ? self.draftIcon : nil)
+                                    : self.editingCar.icon;
     if (self.editingCar) {
         BOOL wasSelected = self.editingCar == app.cars.selected;
         self.editingCar.name = name;
+        self.editingCar.icon = icon;
         if (wasSelected) [app.cars selectCar:self.editingCar];
         else [app.cars save];
     } else {
         Car *car = [[Car alloc] init];
         car.name = name;
+        car.icon = icon;
         [app.cars addCar:car];
         [app.cars selectCar:car];
     }
