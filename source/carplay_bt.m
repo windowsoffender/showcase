@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <unistd.h>
@@ -127,7 +128,7 @@ extern const void *hci_write_extended_inquiry_response, *hci_write_simple_pairin
 extern const void *hci_accept_connection_request;
 extern const void *hci_disconnect;
 extern const void *hci_io_capability_request_reply, *hci_user_confirmation_request_reply;
-extern const void *rfcomm_register_service, *rfcomm_accept_connection;
+extern const void *rfcomm_register_service, *rfcomm_accept_connection, *rfcomm_decline_connection;
 extern const void *rfcomm_create_channel, *sdp_client_query_rfcomm_services;
 extern void run_loop_set_timer(void *timer, uint32_t milliseconds);
 extern void run_loop_set_timer_handler(void *timer, void (*handler)(void *timer));
@@ -135,6 +136,7 @@ extern void run_loop_add_timer(void *timer);
 extern int  run_loop_remove_timer(void *timer);
 extern const void *sdp_register_service_record;
 extern const void *hci_read_bd_addr;
+extern const void *hci_remote_name_request;
 
 #define R16(b,p) (((uint16_t)(b)[(p)+1])<<8|(b)[(p)])
 
@@ -163,17 +165,24 @@ static uint8_t iap2_detect[] = { 0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10 };
  * the phone does not reconnect on its own. The last iPhone that passed
  * authentication is remembered and paged until it connects. */
 #define LAST_IPHONE_PATH "/var/mobile/Library/Showcase/last-iphone"
+/* Every iPhone that passed authentication, one "AA:BB:CC:DD:EE:FF<TAB>name"
+ * line each. Showcase lists them so the user can pick which one to page; the
+ * pick is written to LAST_IPHONE_PATH. */
+#define KNOWN_IPHONES_PATH "/var/mobile/Library/Showcase/iphones"
+#define SHOWCASE_IPHONES_NOTIFICATION "com.rostane.showcase.iphones"
 #define PAGE_RETRY_MS 10000
 static uint8_t page_addr[6];            /* display order */
 static int page_known = 0, page_busy = 0, page_channel = 0, timer_armed = 0;
 static uint8_t peer_addr[6];            /* peer of the open channel, display order */
 static int have_peer = 0;
+static char peer_name[249];             /* from a remote name request, UTF-8 */
 static uint64_t page_timer[16];         /* opaque timer_source_t, zeroed */
 /* Service search pattern: the iPhone's iAP2 UUID 00000000-DECA-FADE-DECA-DEAFDECACAFE */
 static uint8_t iap2_device_pattern[] = {
     0x35, 0x11, 0x1C, 0x00, 0x00, 0x00, 0x00, 0xDE, 0xCA, 0xFA, 0xDE,
     0xDE, 0xCA, 0xDE, 0xAF, 0xDE, 0xCA, 0xCA, 0xFE };
 static void load_last_iphone(void);
+static void remember_peer_iphone(void);
 static void schedule_page(uint32_t milliseconds);
 
 /* ── State tracking ── */
@@ -462,6 +471,53 @@ static void save_last_iphone(void) {
             peer_addr[0], peer_addr[1], peer_addr[2], peer_addr[3], peer_addr[4], peer_addr[5]);
     fclose(file);
     rename(LAST_IPHONE_PATH ".tmp", LAST_IPHONE_PATH);
+    remember_peer_iphone();
+}
+
+/* Adds or updates the peer in KNOWN_IPHONES_PATH. A blank name keeps the
+ * one already on file. */
+static void remember_peer_iphone(void) {
+    if (!have_peer) return;
+    char addr[18];
+    snprintf(addr, sizeof(addr), "%02X:%02X:%02X:%02X:%02X:%02X",
+             peer_addr[0], peer_addr[1], peer_addr[2], peer_addr[3], peer_addr[4], peer_addr[5]);
+    char name[249] = "";
+    strncpy(name, peer_name, sizeof(name) - 1);
+    for (char *c = name; *c; c++) if (*c == '\t' || *c == '\n' || *c == '\r') *c = ' ';
+
+    mkdir("/var/mobile/Library/Showcase", 0755);
+    FILE *in = fopen(KNOWN_IPHONES_PATH, "r");
+    FILE *out = fopen(KNOWN_IPHONES_PATH ".tmp", "w");
+    if (!out) { if (in) fclose(in); return; }
+    char line[300];
+    while (in && fgets(line, sizeof(line), in)) {
+        if (!strncasecmp(line, addr, 17)) {
+            if (!name[0] && line[17] == '\t') {
+                strncpy(name, line + 18, sizeof(name) - 1);
+                name[strcspn(name, "\r\n")] = 0;
+            }
+            continue;
+        }
+        fputs(line, out);
+    }
+    if (in) fclose(in);
+    fprintf(out, "%s\t%s\n", addr, name);
+    fclose(out);
+    rename(KNOWN_IPHONES_PATH ".tmp", KNOWN_IPHONES_PATH);
+    printf("[PAGE] remembered iPhone %s '%s'\n", addr, name);
+    notify_post(SHOWCASE_IPHONES_NOTIFICATION);
+}
+
+static int iphone_is_known(const uint8_t addr[6]) {
+    char want[18], line[300];
+    snprintf(want, sizeof(want), "%02X:%02X:%02X:%02X:%02X:%02X",
+             addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+    FILE *file = fopen(KNOWN_IPHONES_PATH, "r");
+    if (!file) return 0;
+    int found = 0;
+    while (!found && fgets(line, sizeof(line), file)) found = !strncasecmp(line, want, 17);
+    fclose(file);
+    return found;
 }
 
 static void page_iphone(void);
@@ -1431,6 +1487,18 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
             printf(" status=0x%02X\n", pkt[2]);
         }
         break;
+    case 0x07:  /* remote name request complete */
+        if (sz >= 9 && pkt[2] == 0 && have_peer) {
+            uint8_t a[6];
+            for (int i = 0; i < 6; i++) a[i] = pkt[8-i];
+            if (memcmp(a, peer_addr, 6)) break;
+            int n = sz - 9 < (int)sizeof(peer_name) - 1 ? sz - 9 : (int)sizeof(peer_name) - 1;
+            memcpy(peer_name, &pkt[9], n);
+            peer_name[n] = 0;
+            printf("[CP] iPhone name '%s'\n", peer_name);
+            if (mfi_auth_succeeded) remember_peer_iphone();
+        }
+        break;
     case 0x92:  /* SDP RFCOMM service found */
         if (page_busy && sz >= 3 && pkt[2]) {
             page_channel = pkt[2];
@@ -1450,6 +1518,16 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
         break;
     case 0x82:{
         uint16_t c=R16(pkt,9);
+        uint8_t a[6];
+        for(int i=0;i<6;i++) a[i]=pkt[7-i];
+        /* Another iPhone is chosen: a known one that reaches out on its own
+         * is turned away. New iPhones still get through so they can pair. */
+        if (page_known && memcmp(a, page_addr, 6) && iphone_is_known(a)) {
+            printf("[CP] RFCOMM IN from %02X:%02X:%02X:%02X:%02X:%02X declined; another iPhone is chosen\n",
+                   a[0], a[1], a[2], a[3], a[4], a[5]);
+            bt_send_cmd(&rfcomm_decline_connection,c,0);
+            break;
+        }
         bt_send_cmd(&rfcomm_accept_connection,c);
         printf("[CP] RFCOMM IN\n");
         break;
@@ -1463,6 +1541,8 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
         if(pkt[2]==0){
             for(int i=0;i<6;i++) peer_addr[i]=pkt[8-i];
             have_peer=1;
+            peer_name[0]=0;
+            bt_send_cmd(&hci_remote_name_request, peer_addr, 1, 0, 0);
             active_cid=R16(pkt,12);rfcomm_mtu=R16(pkt,14);
             iap2_detected=0;link_established=0;detect_count=0;reset_wireless_handoff_state();
             printf("[CP] RFCOMM OPEN cid=0x%04x mtu=%d\n",active_cid,rfcomm_mtu);

@@ -3077,47 +3077,10 @@ static UIImage *showcase_star_image(CGFloat side);
 @end
 
 /* ═══════════════════════════════════════════════════════════════
- * Shared drawing: settings glyph and connection progress
+ * Shared drawing: star glyph and connection progress
  * ═══════════════════════════════════════════════════════════════ */
 
-/* SF Symbols do not exist on iOS 12, so the gear is drawn once as a
- * template image: a toothed ring with a round hole, tinted by the button. */
-static UIImage *showcase_gear_image(CGFloat side) {
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(side, side), NO, 0);
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    CGPoint c = CGPointMake(side / 2.0, side / 2.0);
-    CGFloat outer = side * 0.48, body = side * 0.36, hole = side * 0.15;
-    const int teeth = 8;
-    UIBezierPath *gear = [UIBezierPath bezierPath];
-    for (int i = 0; i < teeth; i++) {
-        double mid = (2.0 * M_PI * i) / teeth;
-        double half = M_PI / teeth * 0.46;
-        double inHalf = M_PI / teeth * 0.62;
-        CGPoint a = CGPointMake(c.x + body * cos(mid - inHalf), c.y + body * sin(mid - inHalf));
-        CGPoint b = CGPointMake(c.x + outer * cos(mid - half), c.y + outer * sin(mid - half));
-        CGPoint d = CGPointMake(c.x + outer * cos(mid + half), c.y + outer * sin(mid + half));
-        CGPoint e = CGPointMake(c.x + body * cos(mid + inHalf), c.y + body * sin(mid + inHalf));
-        if (i == 0) [gear moveToPoint:a]; else [gear addLineToPoint:a];
-        [gear addLineToPoint:b];
-        [gear addLineToPoint:d];
-        [gear addLineToPoint:e];
-        double next = (2.0 * M_PI * (i + 1)) / teeth;
-        [gear addArcWithCenter:c radius:body startAngle:mid + inHalf
-                    endAngle:next - inHalf clockwise:YES];
-    }
-    [gear closePath];
-    [gear appendPath:[UIBezierPath bezierPathWithArcCenter:c radius:hole
-        startAngle:0 endAngle:2.0 * M_PI clockwise:NO]];
-    gear.usesEvenOddFillRule = YES;
-    [[UIColor whiteColor] setFill];
-    [gear fill];
-    (void)ctx;
-    UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-}
-
-/* A five-pointed star, drawn like the gear as a template image. */
+/* A five-pointed star, drawn as a template image tinted by the button. */
 static UIImage *showcase_star_image(CGFloat side) {
     UIGraphicsBeginImageContextWithOptions(CGSizeMake(side, side), NO, 0);
     CGPoint c = CGPointMake(side / 2.0, side * 0.53);
@@ -3288,6 +3251,75 @@ typedef NS_ENUM(NSInteger, ConnectStep) {
 @end
 
 /* ═══════════════════════════════════════════════════════════════
+ * iPhones: carplay_bt pages the chosen one and records every iPhone that
+ * passes authentication, with the name Bluetooth reports for it.
+ * ═══════════════════════════════════════════════════════════════ */
+
+#define LAST_IPHONE_PATH   "/var/mobile/Library/Showcase/last-iphone"
+#define KNOWN_IPHONES_PATH "/var/mobile/Library/Showcase/iphones"
+#define SHOWCASE_IPHONES_NOTIFICATION "com.rostane.showcase.iphones"
+
+static NSString *showcase_selected_iphone(void) {
+    NSString *text = [[[NSString stringWithContentsOfFile:@LAST_IPHONE_PATH
+        encoding:NSUTF8StringEncoding error:NULL]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        uppercaseString];
+    return text.length == 17 ? text : nil;
+}
+
+/* Most recently connected first, as @[address, name]. The chosen iPhone is
+ * listed even when an older Showcase saved it without a name. */
+static NSArray<NSArray<NSString *> *> *showcase_known_iphones(void) {
+    NSMutableArray<NSArray<NSString *> *> *list = [NSMutableArray array];
+    NSString *text = [NSString stringWithContentsOfFile:@KNOWN_IPHONES_PATH
+        encoding:NSUTF8StringEncoding error:NULL];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSArray<NSString *> *parts = [line componentsSeparatedByString:@"\t"];
+        NSString *address = [parts[0] uppercaseString];
+        if (address.length != 17) continue;
+        NSString *name = parts.count > 1 ? parts[1] : @"";
+        [list insertObject:@[address, name] atIndex:0];
+    }
+    NSString *selected = showcase_selected_iphone();
+    BOOL listed = NO;
+    for (NSArray<NSString *> *phone in list) listed |= [phone[0] isEqualToString:selected];
+    if (selected && !listed) [list insertObject:@[selected, @""] atIndex:0];
+    return list;
+}
+
+static NSString *showcase_iphone_name(NSString *address) {
+    for (NSArray<NSString *> *phone in showcase_known_iphones())
+        if ([phone[0] isEqualToString:address] && phone[1].length) return phone[1];
+    return @"iPhone";
+}
+
+static void showcase_select_iphone(NSString *address) {
+    if (!address.length) {
+        unlink(LAST_IPHONE_PATH);
+        return;
+    }
+    mkdir("/var/mobile/Library/Showcase", 0755);
+    [[address stringByAppendingString:@"\n"] writeToFile:@LAST_IPHONE_PATH
+        atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+}
+
+static void showcase_forget_iphone(NSString *address) {
+    NSString *text = [NSString stringWithContentsOfFile:@KNOWN_IPHONES_PATH
+        encoding:NSUTF8StringEncoding error:NULL] ?: @"";
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        if (!line.length || [[line uppercaseString] hasPrefix:address]) continue;
+        [kept addObject:line];
+    }
+    NSString *rest = kept.count
+        ? [[kept componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] : @"";
+    [rest writeToFile:@KNOWN_IPHONES_PATH atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    if ([showcase_selected_iphone() isEqualToString:address]) showcase_select_iphone(nil);
+}
+
+static UIEdgeInsets showcase_safe_insets(UIView *view);
+
+/* ═══════════════════════════════════════════════════════════════
  * AppDelegate — state machine, UI, IPC
  * ═══════════════════════════════════════════════════════════════ */
 
@@ -3299,14 +3331,24 @@ typedef NS_ENUM(NSInteger, ConnectStep) {
 @property (nonatomic, strong)
     NSMutableDictionary<NSNumber *, CarPlayAudioPlayer *> *audioPlayers;
 
-/* Setup overlay */
-@property (nonatomic, strong) UIView   *setupOverlay;
+/* Dashboard */
+@property (nonatomic, strong) ControlsOverlayView *setupOverlay;
+@property (nonatomic, strong) UIImageView *logoView;
+@property (nonatomic, strong) UIImageView *heroView;
 @property (nonatomic, strong) UILabel  *titleLabel;
+@property (nonatomic, strong) UIView   *card;
+@property (nonatomic, strong) UILabel  *eyebrowLabel;
 @property (nonatomic, strong) UILabel  *headlineLabel;
-@property (nonatomic, strong) UIButton *primaryButton;     /* Start CarPlay / Open Settings */
-@property (nonatomic, strong) UIButton *secondaryButton;   /* Cancel */
+@property (nonatomic, strong) UILabel  *hintLabel;
+@property (nonatomic, strong) UIButton *primaryButton;     /* Start CarPlay / Back to CarPlay / Open Settings */
+@property (nonatomic, strong) UIButton *phoneButton;       /* Choose iPhone */
+@property (nonatomic, strong) UIButton *secondaryButton;   /* Cancel / Disconnect */
+@property (nonatomic, strong) UIButton *dashSettingsButton;
+@property (nonatomic, strong) UILabel  *settingsHint;
+@property (nonatomic, strong) UILabel  *versionLabel;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 @property (nonatomic, strong) ConnectStepsView *stepsView;
+@property (nonatomic, strong) UIButton *starButton;
 
 /* Connection progress shown while the iPhone connects */
 @property (nonatomic, assign) NSInteger connectCompleted;
@@ -3320,15 +3362,9 @@ typedef NS_ENUM(NSInteger, ConnectStep) {
 @property (nonatomic, strong) NSTimer *hotspotWatchdog;
 @property (nonatomic, strong) NSTimer *discoveryTimer;
 
-/* Floating chrome */
-@property (nonatomic, strong) UIButton *closeButton;       /* top-right, only ACTIVE */
-@property (nonatomic, strong) UIButton *settingsButton;    /* top-left, revealed with close during Active */
-@property (nonatomic, strong) UIButton *starButton;        /* top-right on the setup screen */
-@property (nonatomic, strong) ControlsOverlayView *controlsOverlay;
-
-/* Three-finger tap is reserved for Showcase chrome and leaves pinch to CarPlay. */
+/* Three-finger tap brings the dashboard over CarPlay and leaves pinch to CarPlay. */
 @property (nonatomic, strong) UITapGestureRecognizer *controlsGesture;
-@property (nonatomic, assign) BOOL chromeVisible;
+@property (nonatomic, assign) BOOL chromeVisible;          /* dashboard shown over a live session */
 /* The iPhone ended a running session; start again and wait for it, as a car
  * head unit does. The Stop button never sets this. */
 @property (nonatomic, assign) BOOL restartAfterStop;
@@ -3493,6 +3529,13 @@ typedef NS_ENUM(NSInteger, ConnectStep) {
         name:UIApplicationWillEnterForegroundNotification object:nil];
 
     [self startObservingBluetoothProgress];
+    int iphonesToken = 0;
+    notify_register_dispatch(SHOWCASE_IPHONES_NOTIFICATION, &iphonesToken,
+                             dispatch_get_main_queue(), ^(int token) {
+        (void)token;
+        [self renderState];
+        [self refreshPresentedSettings];
+    });
     [self transitionTo:StateIdle];
 #ifdef SHOWCASE_UI_PREVIEW
     [self schedulePreviewFromFile];
@@ -3711,58 +3754,106 @@ static pid_t reusable_baa_broker(void) {
 
 /* ─── UI construction ──────────────────────────────────────── */
 
+- (UIButton *)dashboardButton:(BOOL)filled action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    if (filled) {
+        b.backgroundColor = [UIColor whiteColor];
+        [b setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+        [b setTitleColor:[UIColor colorWithWhite:0 alpha:0.4] forState:UIControlStateHighlighted];
+    } else {
+        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+        b.layer.borderWidth = 1;
+        b.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+        [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        [b setTitleColor:[UIColor colorWithWhite:1 alpha:0.4] forState:UIControlStateHighlighted];
+    }
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.titleLabel.minimumScaleFactor = 0.75;
+    b.titleEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [self.setupOverlay addSubview:b];
+    return b;
+}
+
+- (UILabel *)dashboardLabel {
+    UILabel *l = [[UILabel alloc] init];
+    l.textColor = [UIColor whiteColor];
+    [self.setupOverlay addSubview:l];
+    return l;
+}
+
+/* The dashboard: start, stop and the iPhone choice in one card, Settings
+ * beside it. It covers the video while CarPlay runs and the three-finger tap
+ * brings it up, so it swallows every touch that misses its buttons. */
 - (void)buildSetupOverlay {
     UIView *content = [self rootContentView];
-    self.setupOverlay = [[UIView alloc] initWithFrame:content.bounds];
+    self.setupOverlay = [[ControlsOverlayView alloc] initWithFrame:content.bounds];
     self.setupOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.setupOverlay.backgroundColor = [UIColor blackColor];
     [content addSubview:self.setupOverlay];
 
-    /* Wordmark */
-    self.titleLabel = [[UILabel alloc] init];
+    UIImage *icon = [UIImage imageNamed:@"Icon-76"] ?: [UIImage imageNamed:@"Icon-60"];
+    self.logoView = [[UIImageView alloc] initWithImage:icon];
+    self.logoView.layer.masksToBounds = YES;
+    [self.setupOverlay addSubview:self.logoView];
+    self.heroView = [[UIImageView alloc] initWithImage:
+        [UIImage imageNamed:@"Icon-1024"] ?: icon];
+    self.heroView.layer.masksToBounds = YES;
+    [self.setupOverlay addSubview:self.heroView];
+
+    self.titleLabel = [self dashboardLabel];
     self.titleLabel.text = @APP_NAME;
-    self.titleLabel.textAlignment = NSTextAlignmentCenter;
-    self.titleLabel.textColor = [UIColor whiteColor];
-    self.titleLabel.font = [UIFont systemFontOfSize:64 weight:UIFontWeightUltraLight];
-    [self.setupOverlay addSubview:self.titleLabel];
 
-    /* Headline (state-dependent) */
-    self.headlineLabel = [[UILabel alloc] init];
-    self.headlineLabel.textAlignment = NSTextAlignmentCenter;
-    self.headlineLabel.textColor = [UIColor whiteColor];
-    self.headlineLabel.font = [UIFont systemFontOfSize:24 weight:UIFontWeightRegular];
+    self.card = [[UIView alloc] init];
+    self.card.backgroundColor = [UIColor colorWithWhite:1 alpha:0.06];
+    self.card.layer.borderWidth = 1;
+    self.card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.10].CGColor;
+    self.card.userInteractionEnabled = NO;
+    [self.setupOverlay addSubview:self.card];
+
+    self.eyebrowLabel = [self dashboardLabel];
+    self.headlineLabel = [self dashboardLabel];
     self.headlineLabel.adjustsFontSizeToFitWidth = YES;
-    self.headlineLabel.minimumScaleFactor = 0.75;
-    [self.setupOverlay addSubview:self.headlineLabel];
+    self.headlineLabel.minimumScaleFactor = 0.6;
+    self.hintLabel = [self dashboardLabel];
+    self.hintLabel.textColor = [UIColor colorWithWhite:1 alpha:0.55];
+    self.hintLabel.numberOfLines = 2;
 
-    /* Spinner, for the states that have no step list */
     self.spinner = [[UIActivityIndicatorView alloc]
         initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge];
     self.spinner.hidesWhenStopped = YES;
     [self.setupOverlay addSubview:self.spinner];
 
-    /* Connection checklist */
     self.stepsView = [[ConnectStepsView alloc] init];
     self.stepsView.userInteractionEnabled = NO;
     self.stepsView.completed = -1;
     [self.setupOverlay addSubview:self.stepsView];
 
-    /* Primary button */
-    self.primaryButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.primaryButton.backgroundColor = [UIColor whiteColor];
-    [self.primaryButton setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
-    [self.primaryButton setTitleColor:[UIColor colorWithWhite:0 alpha:0.4] forState:UIControlStateHighlighted];
-    self.primaryButton.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold];
-    [self.primaryButton addTarget:self action:@selector(primaryTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.setupOverlay addSubview:self.primaryButton];
+    self.primaryButton = [self dashboardButton:YES action:@selector(primaryTapped)];
+    self.phoneButton = [self dashboardButton:NO action:@selector(phoneTapped)];
+    self.secondaryButton = [self dashboardButton:NO action:@selector(secondaryTapped)];
+    self.dashSettingsButton = [self dashboardButton:NO action:@selector(settingsTapped)];
+    [self.dashSettingsButton setTitle:L(@"Settings") forState:UIControlStateNormal];
+    self.settingsHint = [self dashboardLabel];
+    self.settingsHint.textColor = [UIColor colorWithWhite:1 alpha:0.5];
+    self.settingsHint.textAlignment = NSTextAlignmentCenter;
+    self.settingsHint.text = L(@"Cars, hotspot, sound and display");
+    self.versionLabel = [self dashboardLabel];
+    self.versionLabel.textColor = [UIColor colorWithWhite:1 alpha:0.35];
+    self.versionLabel.attributedText = [[NSAttributedString alloc]
+        initWithString:[NSString stringWithFormat:@"%@ · %@",
+            [@APP_NAME uppercaseString], @APP_VERSION]
+        attributes:@{ NSKernAttributeName: @1.5,
+                      NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightMedium] }];
 
-    /* Secondary button (Cancel) */
-    self.secondaryButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    [self.secondaryButton setTitleColor:[UIColor colorWithWhite:1 alpha:0.7] forState:UIControlStateNormal];
-    [self.secondaryButton setTitleColor:[UIColor colorWithWhite:1 alpha:0.3] forState:UIControlStateHighlighted];
-    self.secondaryButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
-    [self.secondaryButton addTarget:self action:@selector(secondaryTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.setupOverlay addSubview:self.secondaryButton];
+    /* GitHub star button, top right */
+    self.starButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.starButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    self.starButton.tintColor = [UIColor whiteColor];
+    [self.starButton setImage:showcase_star_image(20) forState:UIControlStateNormal];
+    self.starButton.accessibilityLabel = L(@"Give us a star on GitHub!");
+    [self.starButton addTarget:self action:@selector(starTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.setupOverlay addSubview:self.starButton];
 
     [self layoutSetupOverlay];
 }
@@ -3773,118 +3864,159 @@ static pid_t reusable_baa_broker(void) {
            self.state == StateAwaitingPhone;
 }
 
-/* Every visible element is stacked in one column and the column is centered
- * in the screen, so no element can overlap another at any screen size. */
+/* Landscape puts the card and Settings side by side, like a car's home
+ * screen. Portrait stacks them. Each column is a list of views laid out top
+ * to bottom, so nothing can overlap at any screen size. */
 - (void)layoutSetupOverlay {
     CGSize s = [self rootContentView].bounds.size;
-    CGFloat W = s.width, H = s.height, cx = W / 2.0;
+    CGFloat W = s.width, H = s.height;
+    UIEdgeInsets safe = showcase_safe_insets(self.setupOverlay);
     BOOL phone = [self isPhone];
-    BOOL shortScreen = H < 560;
+    BOOL sideBySide = W > H && W >= 560;
+    BOOL roomy = H >= 600;
     BOOL connecting = [self isConnectingState];
 
-    self.titleLabel.font = [UIFont systemFontOfSize:(phone ? 44 : 64) weight:UIFontWeightUltraLight];
-    self.headlineLabel.font = [UIFont systemFontOfSize:(phone ? 20 : 24) weight:UIFontWeightRegular];
-    self.primaryButton.titleLabel.font = [UIFont systemFontOfSize:(phone ? 16 : 18) weight:UIFontWeightSemibold];
-    self.secondaryButton.titleLabel.font = [UIFont systemFontOfSize:(phone ? 14 : 15) weight:UIFontWeightRegular];
+    CGFloat margin = phone ? 20 : 44;
+    CGFloat left = MAX(safe.left, margin), right = MAX(safe.right, margin);
+    CGFloat top = MAX(safe.top, phone ? 12 : 26);
+    CGFloat bottom = MAX(safe.bottom, phone ? 12 : 24);
+    CGFloat pad = phone ? 18 : 30;
+    CGFloat btnH = phone ? 46 : 56, smallBtnH = phone ? 42 : 52;
 
-    CGFloat side = phone ? 70 : 40;
-    CGFloat colW = MIN(W - side * 2, 560);
-    CGFloat btnW = MIN(240, W - 80);
-    CGFloat btnH = phone ? 46 : 52;
+    /* Header: icon, wordmark, star */
+    CGFloat logo = phone ? 30 : 40;
+    self.logoView.frame = CGRectMake(left, top, logo, logo);
+    self.logoView.layer.cornerRadius = logo * 0.2237;
+    self.titleLabel.font = [UIFont systemFontOfSize:(phone ? 22 : 28) weight:UIFontWeightSemibold];
+    self.titleLabel.frame = CGRectMake(left + logo + 12, top, 260, logo);
+    CGFloat star = phone ? 36 : 44;
+    self.starButton.frame = CGRectMake(W - right - star, top + (logo - star) / 2.0, star, star);
+    self.starButton.layer.cornerRadius = star / 2.0;
+    CGFloat y0 = top + logo + (roomy ? 34 : 14);
 
-    /* The wordmark yields its space to the checklist on short screens. */
-    self.titleLabel.hidden = connecting && shortScreen;
+    CGFloat gap = phone ? 18 : 40;
+    CGFloat cardW, cardX, sideX = 0, sideW = 0;
+    if (sideBySide) {
+        CGFloat avail = W - left - right - gap;
+        cardW = floor(avail * 0.6);
+        cardX = left;
+        sideX = left + cardW + gap;
+        sideW = avail - cardW;
+    } else {
+        cardW = MIN(W - left - right, 600);
+        cardX = floor((W - cardW) / 2.0);
+    }
+
+    /* Card contents */
+    self.eyebrowLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    self.headlineLabel.font = [UIFont systemFontOfSize:(phone ? 22 : 30) weight:UIFontWeightSemibold];
+    self.hintLabel.font = [UIFont systemFontOfSize:(phone ? 14 : 16) weight:UIFontWeightRegular];
+    for (UIButton *b in @[self.primaryButton, self.phoneButton, self.secondaryButton, self.dashSettingsButton])
+        b.titleLabel.font = [UIFont systemFontOfSize:(phone ? 16 : 18)
+            weight:(b == self.primaryButton ? UIFontWeightSemibold : UIFontWeightMedium)];
+
+    CGFloat innerW = cardW - pad * 2;
+    CGFloat hintH = 0;
+    if (self.hintLabel.text.length) {
+        hintH = ceil([self.hintLabel.text boundingRectWithSize:CGSizeMake(innerW, CGFLOAT_MAX)
+            options:NSStringDrawingUsesLineFragmentOrigin
+            attributes:@{ NSFontAttributeName: self.hintLabel.font } context:nil].size.height);
+        hintH = MIN(hintH, ceil(self.hintLabel.font.lineHeight * 2));
+    }
+    /* The checklist folds to three rows when the card would not fit. */
     self.stepsView.hidden = !connecting;
-    self.stepsView.compact = shortScreen;
+    self.stepsView.compact = NO;
+    CGFloat spaceForCard = H - y0 - bottom - (sideBySide ? 0 : smallBtnH + 24);
 
     NSMutableArray<NSArray *> *items = [NSMutableArray array];
-    void (^add)(UIView *, CGFloat, CGFloat, CGFloat) =
-        ^(UIView *view, CGFloat width, CGFloat height, CGFloat gapAfter) {
-            if (view.hidden || height <= 0) return;
-            [items addObject:@[view, @(width), @(height), @(gapAfter)]];
-        };
-    add(self.titleLabel, W, phone ? 54 : 78, shortScreen ? 18 : (phone ? 26 : 48));
-    add(self.spinner, 36, 36, 20);
-    add(self.headlineLabel, colW, phone ? 28 : 32,
-        connecting ? (shortScreen ? 18 : 28) : (phone ? 26 : 36));
-    add(self.stepsView, colW, [self.stepsView preferredHeightForWidth:colW], shortScreen ? 14 : 28);
-    add(self.primaryButton, btnW, btnH, phone ? 12 : 16);
-    add(self.secondaryButton, btnW, phone ? 30 : 34, 10);
-
-    CGFloat total = 0;
-    for (NSUInteger i = 0; i < items.count; i++) {
-        total += [items[i][2] doubleValue];
-        if (i + 1 < items.count) total += [items[i][3] doubleValue];
+    CGFloat (^stack)(void) = ^CGFloat(void) {
+        [items removeAllObjects];
+        void (^add)(UIView *, CGFloat, CGFloat, CGFloat) =
+            ^(UIView *view, CGFloat width, CGFloat height, CGFloat gapAfter) {
+                if (view.hidden || height <= 0) return;
+                [items addObject:@[view, @(width), @(height), @(gapAfter)]];
+            };
+        add(self.eyebrowLabel, innerW, 16, 8);
+        add(self.headlineLabel, innerW, phone ? 30 : 38, 6);
+        add(self.hintLabel, innerW, hintH, phone ? 14 : 22);
+        /* The checklist draws a centered column; keep it at the card's left edge. */
+        CGFloat stepsW = MIN(innerW, self.stepsView.compact ? 320 : 360);
+        add(self.stepsView, stepsW, [self.stepsView preferredHeightForWidth:stepsW], phone ? 14 : 22);
+        add(self.spinner, 36, 36, 18);
+        add(self.primaryButton, innerW, btnH, 12);
+        add(self.phoneButton, innerW, smallBtnH, 12);
+        add(self.secondaryButton, innerW, smallBtnH, 12);
+        CGFloat total = 0;
+        for (NSUInteger i = 0; i < items.count; i++) {
+            total += [items[i][2] doubleValue];
+            if (i + 1 < items.count) total += [items[i][3] doubleValue];
+        }
+        return total + pad * 2;
+    };
+    CGFloat cardH = stack();
+    if (connecting && cardH > spaceForCard) {
+        self.stepsView.compact = YES;
+        cardH = stack();
     }
-    CGFloat y = MAX(phone ? 14 : 40, floor((H - total) * (phone ? 0.5 : 0.46)));
+    if (connecting && cardH > spaceForCard && !self.hintLabel.hidden) {
+        self.hintLabel.hidden = YES;
+        cardH = stack();
+    }
+
+    /* Portrait centers the card and its Settings button as one block. */
+    CGFloat cardY = y0;
+    if (!sideBySide) {
+        CGFloat block = cardH + 24 + smallBtnH;
+        cardY = MAX(y0, floor(y0 + (H - y0 - bottom - block) * 0.4));
+    }
+    self.card.frame = CGRectMake(cardX, cardY, cardW, cardH);
+    self.card.layer.cornerRadius = phone ? 18 : 26;
+    CGFloat y = cardY + pad;
     for (NSArray *item in items) {
         UIView *view = item[0];
         CGFloat width = [item[1] doubleValue], height = [item[2] doubleValue];
-        view.frame = CGRectMake(floor(cx - width / 2.0), floor(y), width, height);
+        view.frame = CGRectMake(cardX + pad, y, width, height);
         y += height + [item[3] doubleValue];
     }
-    self.primaryButton.layer.cornerRadius = btnH / 2.0;
+    for (UIButton *b in @[self.primaryButton, self.phoneButton, self.secondaryButton])
+        b.layer.cornerRadius = b.bounds.size.height / 2.0;
+
+    /* Settings column */
+    BOOL hero = sideBySide && roomy;
+    self.heroView.hidden = !hero;
+    self.settingsHint.hidden = !sideBySide || !roomy;
+    self.versionLabel.hidden = !roomy;
+    self.settingsHint.font = [UIFont systemFontOfSize:14 weight:UIFontWeightRegular];
+    if (sideBySide) {
+        /* Fixed positions, so the column stays put while the card changes. */
+        CGFloat sy = y0;
+        if (hero) {
+            CGFloat heroBox = 200, side = MIN(120, sideW * 0.5);
+            self.heroView.frame = CGRectMake(sideX + floor((sideW - side) / 2.0),
+                y0 + floor((heroBox - side) / 2.0), side, side);
+            self.heroView.layer.cornerRadius = side * 0.2237;
+            sy = y0 + heroBox + 20;
+        }
+        self.dashSettingsButton.frame = CGRectMake(sideX, sy, sideW, smallBtnH);
+        sy += smallBtnH + 10;
+        self.settingsHint.frame = CGRectMake(sideX, sy, sideW, 20);
+        sy += 20 + 26;
+        self.versionLabel.textAlignment = NSTextAlignmentCenter;
+        self.versionLabel.frame = CGRectMake(sideX, sy, sideW, 20);
+    } else {
+        CGFloat sy = cardY + cardH + 24;
+        self.dashSettingsButton.frame = CGRectMake(cardX, sy, cardW, smallBtnH);
+        self.versionLabel.textAlignment = NSTextAlignmentCenter;
+        self.versionLabel.frame = CGRectMake(cardX, H - bottom - 20, cardW, 20);
+        self.versionLabel.hidden = !roomy || sy + smallBtnH + 30 > H - bottom - 20;
+    }
+    self.dashSettingsButton.layer.cornerRadius = smallBtnH / 2.0;
     [self.stepsView setNeedsLayout];
 }
 
+/* Three-finger tap during CarPlay brings the dashboard over the video. */
 - (void)buildChrome {
     UIView *content = [self rootContentView];
-    CGFloat sz = 44;
-    CGFloat margin = 18;
-    CGSize bs = content.bounds.size;
-
-    self.controlsOverlay = [[ControlsOverlayView alloc]
-        initWithFrame:content.bounds];
-    self.controlsOverlay.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.controlsOverlay.backgroundColor =
-        [UIColor colorWithWhite:0 alpha:0.52];
-    self.controlsOverlay.hidden = YES;
-    [content addSubview:self.controlsOverlay];
-
-    /* Any tap on the dimmed screen returns to CarPlay. */
-    [self.controlsOverlay addGestureRecognizer:[[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(hideChrome)]];
-
-    /* Close button, top right, only while CarPlay runs */
-    self.closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.closeButton.frame = CGRectMake(bs.width - sz - margin, margin, sz, sz);
-    self.closeButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-    self.closeButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
-    self.closeButton.layer.cornerRadius = sz / 2.0;
-    [self.closeButton setTitle:@"×" forState:UIControlStateNormal];
-    [self.closeButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    self.closeButton.titleLabel.font = [UIFont systemFontOfSize:30 weight:UIFontWeightLight];
-    self.closeButton.titleEdgeInsets = UIEdgeInsetsMake(-3, 0, 0, 0);
-    self.closeButton.hidden = YES;
-    [self.closeButton addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
-    [content addSubview:self.closeButton];
-
-    /* Settings button, top left */
-    self.settingsButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.settingsButton.frame = CGRectMake(margin, margin, sz, sz);
-    self.settingsButton.autoresizingMask = UIViewAutoresizingFlexibleRightMargin;
-    self.settingsButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
-    self.settingsButton.layer.cornerRadius = sz / 2.0;
-    self.settingsButton.tintColor = [UIColor whiteColor];
-    [self.settingsButton setImage:showcase_gear_image(22) forState:UIControlStateNormal];
-    self.settingsButton.adjustsImageWhenHighlighted = YES;
-    self.settingsButton.accessibilityLabel = L(@"Settings");
-    [self.settingsButton addTarget:self action:@selector(settingsTapped) forControlEvents:UIControlEventTouchUpInside];
-    [content addSubview:self.settingsButton];
-
-    /* GitHub star button, top right; part of the setup screen, so it hides with it. */
-    self.starButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.starButton.frame = CGRectMake(bs.width - sz - margin, margin, sz, sz);
-    self.starButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-    self.starButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
-    self.starButton.layer.cornerRadius = sz / 2.0;
-    self.starButton.tintColor = [UIColor whiteColor];
-    [self.starButton setImage:showcase_star_image(20) forState:UIControlStateNormal];
-    self.starButton.accessibilityLabel = L(@"Give us a star on GitHub!");
-    [self.starButton addTarget:self action:@selector(starTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.setupOverlay addSubview:self.starButton];
-
     self.controlsGesture = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(toggleChrome:)];
     self.controlsGesture.numberOfTouchesRequired = 3;
@@ -3988,11 +4120,15 @@ static pid_t reusable_baa_broker(void) {
     [self.stepsView setNeedsLayout];
 }
 
+- (void)setDashboardButton:(UIButton *)button title:(NSString *)title {
+    button.hidden = title == nil;
+    if (title) [button setTitle:title forState:UIControlStateNormal];
+}
+
 - (void)renderState {
-    self.setupOverlay.hidden = NO;
-    self.closeButton.hidden = YES;
-    self.controlsGesture.enabled = (self.state == StateActive);
-    if (self.state != StateActive) {
+    BOOL active = self.state == StateActive;
+    self.controlsGesture.enabled = active;
+    if (!active) {
         /* Restore the 1024x768 canvas in every non-Active state. */
         if ([self isPhone] && self.vc.fullscreenMode) {
             self.vc.fullscreenMode = NO;
@@ -4000,101 +4136,123 @@ static pid_t reusable_baa_broker(void) {
         }
         self.videoView.transform = CGAffineTransformIdentity;
         self.chromeVisible = NO;
-        self.controlsOverlay.hidden = YES;
-        self.controlsOverlay.alpha = 1;
-        self.settingsButton.hidden = NO;
-        self.settingsButton.alpha = 1.0;
-        self.closeButton.alpha = 1.0;
     }
+    self.setupOverlay.hidden = active && !self.chromeVisible;
+    self.setupOverlay.alpha = 1;
+    /* Over a live session the dashboard lets a little of CarPlay show through. */
+    self.setupOverlay.backgroundColor = active
+        ? [UIColor colorWithWhite:0 alpha:0.86] : [UIColor blackColor];
     self.spinner.hidden = YES; [self.spinner stopAnimating];
-    self.primaryButton.hidden = YES;
     self.primaryButton.enabled = YES;
     self.primaryButton.alpha = 1.0;
-    self.secondaryButton.hidden = YES;
+    self.hintLabel.hidden = NO;
+    [self.secondaryButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
 
     Car *sel = self.cars.selected;
     NSString *carName = sel.name.length ? sel.name : L(@"your car");
+    NSString *phoneAddress = showcase_selected_iphone();
+    NSString *phoneName = phoneAddress ? showcase_iphone_name(phoneAddress) : nil;
+    NSString *headline = nil, *hint = nil, *primary = nil, *secondary = nil;
+    BOOL choosePhone = YES;
 
     switch (self.state) {
-        case StateIdle: {
-            BOOL apReady = [self.cars apReady];
-            self.primaryButton.hidden = NO;
-
-            if (!apReady) {
+        case StateIdle:
+            if (![self.cars apReady]) {
                 /* First run: Wi-Fi setup is the headline action. */
-                self.headlineLabel.text = L(@"Welcome");
-                [self.primaryButton setTitle:L(@"Set Up Wi-Fi") forState:UIControlStateNormal];
+                headline = L(@"Welcome");
+                primary = L(@"Set Up Wi-Fi");
+                choosePhone = NO;
+            } else if (self.baaLoading) {
+                headline = L(@"Preparing");
+                primary = L(@"Preparing…");
+                self.primaryButton.enabled = NO;
+                self.primaryButton.alpha = 0.55;
+            } else if (!self.baaReady) {
+                headline = L(@"Connect to the Internet");
+                hint = L(@"Showcase needs the internet once to get ready.");
+                primary = L(@"Try Again");
             } else {
-                if (self.baaLoading) {
-                    self.headlineLabel.text = L(@"Preparing");
-                    [self.primaryButton setTitle:L(@"Preparing…") forState:UIControlStateNormal];
-                    self.primaryButton.enabled = NO;
-                    self.primaryButton.alpha = 0.55;
-                } else if (!self.baaReady) {
-                    self.headlineLabel.text = L(@"Connect to the Internet");
-                    [self.primaryButton setTitle:L(@"Try Again")
-                                       forState:UIControlStateNormal];
-                } else {
-                    self.headlineLabel.text = L(@"Wireless CarPlay");
-                    [self.primaryButton setTitle:L(@"Start CarPlay")
-                                       forState:UIControlStateNormal];
-                }
+                headline = phoneName
+                    ? [NSString stringWithFormat:L(@"Ready for %@"), phoneName]
+                    : L(@"Ready when you are");
+                hint = phoneName
+                    ? [NSString stringWithFormat:L(@"Shows up as %@ in CarPlay on your iPhone."), carName]
+                    : [NSString stringWithFormat:L(@"On your iPhone go to Settings › General › CarPlay and pick %@."), carName];
+                primary = L(@"Start CarPlay");
             }
             break;
-        }
 
         case StateAwaitingAP:
             if (!self.hotspotManual) {
-                self.headlineLabel.text = L(@"Starting Personal Hotspot");
+                headline = L(@"Starting Personal Hotspot");
                 self.spinner.hidden = NO;
                 [self.spinner startAnimating];
             } else {
-                self.headlineLabel.text = L(@"Turn On Personal Hotspot");
-                [self.primaryButton setTitle:L(@"Open Settings") forState:UIControlStateNormal];
-                self.primaryButton.hidden = NO;
+                headline = L(@"Turn On Personal Hotspot");
+                primary = L(@"Open Settings");
             }
-            [self.secondaryButton setTitle:L(@"Cancel") forState:UIControlStateNormal];
-            self.secondaryButton.hidden = NO;
+            secondary = L(@"Cancel");
             break;
 
         case StatePreparingBT:
         case StatePreparingNet:
-            self.headlineLabel.text = L(@"Getting Ready");
+            headline = L(@"Getting Ready");
             [self updateConnectSteps];
+            choosePhone = NO;
             break;
 
         case StateAwaitingPhone:
-            self.headlineLabel.text = self.connectCompleted >= ConnectStepPhoneBluetooth
-                ? L(@"Connecting")
-                : [NSString stringWithFormat:L(@"Choose %@ in CarPlay on your iPhone"), carName];
+            if (self.connectCompleted >= ConnectStepPhoneBluetooth) {
+                headline = phoneName
+                    ? [NSString stringWithFormat:L(@"Connecting to %@"), phoneName]
+                    : L(@"Connecting");
+            } else if (phoneName) {
+                headline = [NSString stringWithFormat:L(@"Looking for %@"), phoneName];
+                hint = L(@"Make sure your iPhone has Bluetooth and Wi-Fi on.");
+            } else {
+                headline = [NSString stringWithFormat:L(@"Choose %@ in CarPlay on your iPhone"), carName];
+            }
             [self updateConnectSteps];
-            [self.secondaryButton setTitle:L(@"Cancel") forState:UIControlStateNormal];
-            self.secondaryButton.hidden = NO;
+            secondary = L(@"Cancel");
             break;
 
         case StateActive:
-            self.setupOverlay.hidden = YES;
-            if ([self isPhone]) {
+            if ([self isPhone] && !self.chromeVisible) {
                 self.vc.fullscreenMode = YES;
                 [self.vc.view setNeedsLayout];
             }
             self.videoView.transform = CGAffineTransformIdentity;
-            self.chromeVisible = NO;
-            self.controlsOverlay.hidden = YES;
-            self.controlsOverlay.alpha = 1;
-            self.settingsButton.hidden = YES;
-            self.closeButton.hidden = YES;
+            headline = [NSString stringWithFormat:L(@"Connected to %@"), phoneName ?: @"iPhone"];
+            hint = L(@"Tap with three fingers to come back here.");
+            primary = L(@"Back to CarPlay");
+            secondary = L(@"Disconnect");
+            [self.secondaryButton setTitleColor:[UIColor colorWithRed:1.0 green:0.42 blue:0.38 alpha:1]
+                                      forState:UIControlStateNormal];
             break;
 
         case StateStopping:
-            self.headlineLabel.text = L(@"Stopping");
+            headline = L(@"Stopping");
             self.spinner.hidden = NO; [self.spinner startAnimating];
+            choosePhone = NO;
             break;
     }
     if (self.state == StateIdle && self.baaLoading) {
         self.spinner.hidden = NO;
         [self.spinner startAnimating];
     }
+
+    self.eyebrowLabel.attributedText = [[NSAttributedString alloc]
+        initWithString:[L(@"Wireless CarPlay") uppercaseString]
+        attributes:@{ NSKernAttributeName: @1.6,
+                      NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.5] }];
+    self.headlineLabel.text = headline;
+    self.hintLabel.text = hint;
+    self.hintLabel.hidden = hint == nil;
+    [self setDashboardButton:self.primaryButton title:primary];
+    [self setDashboardButton:self.secondaryButton title:secondary];
+    [self setDashboardButton:self.phoneButton title:!choosePhone ? nil
+        : phoneName ? [NSString stringWithFormat:@"%@ · %@", L(@"Choose iPhone"), phoneName]
+                    : L(@"Choose iPhone")];
     [self layoutSetupOverlay];
 }
 
@@ -4107,19 +4265,44 @@ static pid_t reusable_baa_broker(void) {
         case StateAwaitingAP:
             [self openHotspotSettings];
             break;
+        case StateActive:
+            [self hideChrome];
+            break;
         default:
             break;
     }
 }
 
 - (void)secondaryTapped {
-    if (self.state == StateAwaitingAP || self.state == StateAwaitingPhone) {
+    if (self.state == StateAwaitingAP || self.state == StateAwaitingPhone ||
+        self.state == StateActive) {
+        ip_log("[DASHBOARD] %s tapped", self.state == StateActive ? "Disconnect" : "Cancel");
         [self stopFlow];
     }
 }
 
-- (void)closeTapped { [self stopFlow]; }
+- (void)phoneTapped { [self presentSettingsPage:@"iphones"]; }
 - (void)settingsTapped { [self presentSettingsPage:nil]; }
+
+/* Picks the iPhone that Bluetooth pages; nil waits for a new one to pair.
+ * A running session reconnects to the new pick, keeping the hotspot up like
+ * any other session drop. */
+- (void)chooseIphone:(NSString *)address {
+    NSString *current = showcase_selected_iphone();
+    BOOL changed = !(address == current || [address isEqualToString:current]);
+    showcase_select_iphone(address);
+    ip_log("[PHONE] chose %s", address ? address.UTF8String : "a new iPhone");
+    [self renderState];
+    if (self.state == StateIdle) {
+        if (!address && [self.cars apReady]) [self attemptStart];
+        return;
+    }
+    if (self.state == StateStopping || (!changed && address)) return;
+    ip_log("[PHONE] restarting CarPlay for the new choice");
+    if (showcase_is_ios8()) self.keepHotspotOnStop = YES;
+    self.restartAfterStop = YES;
+    [self stopFlow];
+}
 
 - (void)starTapped {
     if (self.vc.presentedViewController) return;
@@ -4148,7 +4331,6 @@ static pid_t reusable_baa_broker(void) {
 }
 
 - (void)settingsDidClose {
-    if (self.state == StateActive && self.chromeVisible) [self hideChrome];
     [self renderState];
     [self presentPendingBluetoothCompatibilityError];
 }
@@ -4156,49 +4338,45 @@ static pid_t reusable_baa_broker(void) {
 - (void)toggleChrome:(UITapGestureRecognizer *)gesture {
     if (self.state != StateActive ||
         gesture.state != UIGestureRecognizerStateRecognized) return;
-    if (self.chromeVisible) {
-        [self hideChrome];
-        return;
-    }
-    [self showChrome];
+    if (self.chromeVisible) [self hideChrome];
+    else                    [self showChrome];
 }
 
 - (void)showChrome {
     if (self.state != StateActive || self.chromeVisible) return;
     self.chromeVisible = YES;
-    self.controlsOverlay.alpha = 0;
-    self.controlsOverlay.hidden = NO;
-    self.settingsButton.hidden = NO;
-    self.closeButton.hidden = NO;
-    [UIView animateWithDuration:0.18 animations:^{
-        self.controlsOverlay.alpha = 1;
-        self.settingsButton.alpha = 1;
-        self.closeButton.alpha = 1;
-    }];
+    if ([self isPhone] && self.vc.fullscreenMode) {
+        self.vc.fullscreenMode = NO;
+        [self.vc.view setNeedsLayout];
+    }
+    [self renderState];
+    self.setupOverlay.alpha = 0;
+    [UIView animateWithDuration:0.18 animations:^{ self.setupOverlay.alpha = 1; }];
 }
+
 - (void)hideChrome {
+    if (!self.chromeVisible) return;
     self.chromeVisible = NO;
     [UIView animateWithDuration:0.18 animations:^{
-        self.controlsOverlay.alpha = 0;
-        self.settingsButton.alpha = 0;
-        self.closeButton.alpha = 0;
+        self.setupOverlay.alpha = 0;
     } completion:^(BOOL d) {
-        if (self.state == StateActive) {
-            self.controlsOverlay.hidden = YES;
-            self.settingsButton.hidden = YES;
-            self.closeButton.hidden = YES;
-        }
+        (void)d;
+        [self renderState];
     }];
 }
 
 #ifdef SHOWCASE_UI_PREVIEW
 /* Development-only: never compiled into packages. Watches
- * /tmp/showcase_preview for a page name, or "steps:N", and shows that screen
- * in place so screens can be captured without a phone or a relaunch. */
+ * /tmp/showcase_preview for a page name, "steps:N" or "active", and shows
+ * that screen in place so screens can be captured without a phone or a
+ * relaunch. "snap:<anything>" only captures what is on screen. A GCD timer,
+ * since NSTimer's block API needs iOS 10. */
 - (void)schedulePreviewFromFile {
     static NSString *lastSpec = nil;
-    [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
-        (void)timer;
+    static dispatch_source_t timer;
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
+    dispatch_source_set_event_handler(timer, ^{
         NSString *spec = [[NSString stringWithContentsOfFile:@"/tmp/showcase_preview"
             encoding:NSUTF8StringEncoding error:NULL]
             stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -4210,6 +4388,10 @@ static pid_t reusable_baa_broker(void) {
                 self.state = n < 1 ? StatePreparingBT : StateAwaitingPhone;
                 self.connectCompleted = n - 1;
                 self.firstTimePairing = n >= 6;
+                [self renderState];
+            } else if ([spec isEqualToString:@"active"]) {
+                self.state = StateActive;
+                self.chromeVisible = YES;
                 [self renderState];
             } else if ([spec isEqualToString:@"home"]) {
                 self.state = StateIdle;
@@ -4231,13 +4413,28 @@ static pid_t reusable_baa_broker(void) {
                                                   atomically:YES];
             });
         };
-        if (self.vc.presentedViewController)
+        if ([spec hasPrefix:@"snap:"])
+            snapshot();
+        else if ([spec hasPrefix:@"do:"]) {
+            /* Presses a dashboard button: do:primary, do:secondary,
+             * do:chrome, do:pair or do:choose:<address>. */
+            NSString *action = [spec substringFromIndex:3];
+            ip_log("[PREVIEW] %s", action.UTF8String);
+            if ([action hasPrefix:@"primary"]) [self primaryTapped];
+            else if ([action hasPrefix:@"secondary"]) [self secondaryTapped];
+            else if ([action hasPrefix:@"chrome"]) [self showChrome];
+            else if ([action hasPrefix:@"pair"]) [self chooseIphone:nil];
+            else if ([action hasPrefix:@"choose:"]) [self chooseIphone:[action substringFromIndex:7]];
+            snapshot();
+        }
+        else if (self.vc.presentedViewController)
             [self.vc dismissViewControllerAnimated:NO completion:^{ apply(); snapshot(); }];
         else {
             apply();
             snapshot();
         }
-    }];
+    });
+    dispatch_resume(timer);
 }
 #endif
 
@@ -6480,6 +6677,7 @@ static UIEdgeInsets showcase_safe_insets(UIView *view) {
 @property (nonatomic, copy) NSString *pageMessage;
 @property (nonatomic, assign) BOOL pageMessageIsError;
 @property (nonatomic, assign) BOOL confirmingDestructive;
+@property (nonatomic, copy) NSString *forgetConfirm;    /* iPhone whose Forget was tapped once */
 @property (nonatomic, assign) BOOL preparingLogs;
 @property (nonatomic, assign) BOOL passwordVisible;
 @property (nonatomic, weak) SoundRouteView *soundRoute;
@@ -6552,6 +6750,7 @@ static BOOL g_settings_hardware_loading = NO;
 - (NSString *)titleForPage:(NSString *)page {
     if ([page isEqualToString:@"root"]) return L(@"Settings");
     if ([page isEqualToString:@"cars"]) return L(@"Cars");
+    if ([page isEqualToString:@"iphones"]) return L(@"iPhones");
     if ([page isEqualToString:@"car"]) return self.editingCar ? L(@"Edit Car") : L(@"New Car");
     if ([page isEqualToString:@"hotspot"]) return L(@"Hotspot");
     if ([page isEqualToString:@"sound"]) return L(@"Sound");
@@ -6743,6 +6942,7 @@ static BOOL g_settings_hardware_loading = NO;
     b.y = 12;
     if ([page isEqualToString:@"root"]) [self buildRoot:b selected:nil];
     else if ([page isEqualToString:@"cars"]) [self buildCars:b];
+    else if ([page isEqualToString:@"iphones"]) [self buildIphones:b];
     else if ([page isEqualToString:@"car"]) [self buildCar:b];
     else if ([page isEqualToString:@"hotspot"]) [self buildHotspot:b];
     else if ([page isEqualToString:@"sound"]) [self buildSound:b];
@@ -7020,6 +7220,11 @@ static BOOL g_settings_hardware_loading = NO;
         [card addRow:[self navRow:L(@"Cars") value:app.cars.selected.name ?: @""
             width:w selected:[selected isEqualToString:@"cars"]
             action:^{ [weakSelf selectSection:@"cars"]; }] height:52];
+        NSString *phone = showcase_selected_iphone();
+        [card addRow:[self navRow:L(@"iPhones")
+            value:phone ? showcase_iphone_name(phone) : @""
+            width:w selected:[selected isEqualToString:@"iphones"]
+            action:^{ [weakSelf selectSection:@"iphones"]; }] height:52];
         [card addRow:[self navRow:L(@"Hotspot")
             value:app.cars.apSSID.length ? app.cars.apSSID : L(@"Not set")
             width:w selected:[selected isEqualToString:@"hotspot"]
@@ -7101,6 +7306,109 @@ static BOOL g_settings_hardware_loading = NO;
             [weakSelf push:@"car"];
         }] height:52];
     }];
+}
+
+- (void)buildIphones:(SettingsPageBuilder *)b {
+    AppDelegate *app = self.appDelegate;
+    CGFloat w = b.width;
+    __weak SettingsViewController *weakSelf = self;
+    Car *car = app.cars.selected;
+    NSString *carName = car.name.length ? car.name : L(@"your car");
+    NSArray<NSArray<NSString *> *> *phones = showcase_known_iphones();
+    NSString *selected = showcase_selected_iphone();
+    UIColor *muted = [UIColor colorWithWhite:1 alpha:0.5];
+
+    if (phones.count) {
+        NSCountedSet *names = [NSCountedSet set];
+        for (NSArray<NSString *> *phone in phones) [names addObject:showcase_iphone_name(phone[0])];
+        [b card:^(SettingsCard *card) {
+            for (NSArray<NSString *> *phone in phones) {
+                NSString *address = phone[0];
+                NSString *name = showcase_iphone_name(address);
+                /* Two iPhones with one name are told apart by their address. */
+                if ([names countForObject:name] > 1)
+                    name = [NSString stringWithFormat:@"%@ · %@", name, [address substringFromIndex:12]];
+                SettingsRow *row = [[SettingsRow alloc] initWithFrame:CGRectMake(0, 0, w, 52)];
+                row.action = ^{ [weakSelf useIphone:address]; };
+                [row addSubview:[self rowTitle:name frame:CGRectMake(16, 0, w - 160, 52)]];
+                if ([address isEqualToString:selected]) {
+                    UIView *check = showcase_check_badge(22, [UIColor whiteColor], [UIColor blackColor]);
+                    check.frame = CGRectMake(w - 134, 15, 22, 22);
+                    [row addSubview:check];
+                }
+                BOOL confirming = [self.forgetConfirm isEqualToString:address];
+                UIButton *forget = [UIButton buttonWithType:UIButtonTypeSystem];
+                forget.frame = CGRectMake(w - 104, 8, 94, 36);
+                forget.contentHorizontalAlignment = UIControlContentHorizontalAlignmentRight;
+                [forget setTitle:confirming ? L(@"Tap Again") : L(@"Forget") forState:UIControlStateNormal];
+                forget.tintColor = confirming ? [self destructiveColor] : [UIColor colorWithWhite:1 alpha:0.6];
+                forget.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightRegular];
+                forget.titleLabel.adjustsFontSizeToFitWidth = YES;
+                objc_setAssociatedObject(forget, "address", address, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                [forget addTarget:self action:@selector(forgetIphoneTapped:)
+                 forControlEvents:UIControlEventTouchUpInside];
+                [row addSubview:forget];
+                [card addRow:row height:52];
+            }
+        }];
+        if (self.sessionRunning && phones.count > 1)
+            [b message:L(@"Picking another iPhone reconnects CarPlay.") color:muted];
+        else
+            [b gap:8];
+    } else {
+        [b message:[NSString stringWithFormat:
+            L(@"No iPhones yet. Start CarPlay, then on your iPhone go to Settings › General › CarPlay and pick %@."),
+            carName] color:muted];
+    }
+    [b card:^(SettingsCard *card) {
+        [card addRow:[self actionRow:L(@"Pair a New iPhone") color:nil width:w enabled:YES action:^{
+            [weakSelf useIphone:nil];
+        }] height:52];
+    }];
+    [b message:[NSString stringWithFormat:
+        L(@"Showcase waits for the new iPhone. On it go to Settings › General › CarPlay and pick %@."),
+        carName] color:muted];
+}
+
+/* nil pairs a new iPhone. Anything that starts or restarts CarPlay closes
+ * Settings first, since the restart waits for the dashboard. */
+- (void)useIphone:(NSString *)address {
+    AppDelegate *app = self.appDelegate;
+    self.forgetConfirm = nil;
+    BOOL same = address && [address isEqualToString:showcase_selected_iphone()];
+    BOOL restarts = !address || (!same && self.sessionRunning);
+    if (!restarts) {
+        if (!same) [app chooseIphone:address];
+        if ([self.initialPage isEqualToString:@"iphones"]) [self close];
+        else [self render];
+        return;
+    }
+    [self.view endEditing:YES];
+    [self dismissViewControllerAnimated:YES completion:^{
+        [app settingsDidClose];
+        [app chooseIphone:address];
+    }];
+}
+
+- (void)forgetIphoneTapped:(UIButton *)sender {
+    NSString *address = objc_getAssociatedObject(sender, "address");
+    if (![self.forgetConfirm isEqualToString:address]) {
+        self.forgetConfirm = address;
+        [self render];
+        __weak SettingsViewController *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (![weakSelf.forgetConfirm isEqualToString:address]) return;
+            weakSelf.forgetConfirm = nil;
+            [weakSelf render];
+        });
+        return;
+    }
+    self.forgetConfirm = nil;
+    ip_log("[PHONE] forgot %s", address.UTF8String);
+    showcase_forget_iphone(address);
+    [self.appDelegate renderState];
+    [self render];
 }
 
 - (void)editCarTapped:(UIButton *)sender {

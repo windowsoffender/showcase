@@ -91,7 +91,8 @@ The package bundles `BTdaemon`, `libBTstack.dylib`, and the BTstack launch daemo
 - Stream telemetry for arrival rate, bitrate, frame gaps, presentation delay, and UI enqueue time.
 - Receiver audio for navigation, calls, radio, Apple Music, and third-party media apps.
 - A named vehicle app with the Showcase icon and a clean CarPlay sidebar.
-- Three-finger controls that dim the video and block CarPlay input until you tap to return.
+- A dashboard to start and stop CarPlay and pick which iPhone connects. A three-finger tap brings it up over CarPlay.
+- Remembers every iPhone that connects, by name. Showcase only reaches out to the one you picked and turns the others away. New iPhones can still pair.
 - Persistent controller pairing, CarPlay screen-resource handoff, and fresh-keyframe recovery after backgrounding.
 - A Bluetooth compatibility report when BTstack cannot control the receiver hardware.
 
