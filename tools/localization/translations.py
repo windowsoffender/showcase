@@ -372,10 +372,16 @@ T = {
         'Tu iPhone mostrará el icono nuevo la próxima vez que se conecte CarPlay.',
         'iPhone 会在下次连接 CarPlay 时显示新图标。',
         '次にCarPlayが接続したときにiPhoneに新しいアイコンが表示されます。'),
-    'Fix Hotspot': ('Réparer le point d’accès', 'Reparar punto de acceso', '修复热点', 'ホットスポットを修復'),
-    'Tap Again to Restart iPad': (
-        'Touchez à nouveau pour redémarrer l’iPad',
-        'Toca otra vez para reiniciar el iPad',
-        '再次轻点以重新启动 iPad',
-        'もう一度タップしてiPadを再起動'),
+    'Joining %@': ('Connexion à %@', 'Conectándose a %@', '正在加入 %@', '%@に接続中'),
+    'Join %@ in Wi-Fi Settings': (
+        'Rejoignez %@ dans les réglages Wi-Fi',
+        'Conéctate a %@ en los ajustes de Wi-Fi',
+        '在 Wi-Fi 设置中加入 %@',
+        'Wi-Fi設定で%@に接続してください'),
+    "Make sure the car's Wi-Fi router is on.": (
+        'Vérifiez que le routeur Wi-Fi de la voiture est allumé.',
+        'Asegúrate de que el router Wi-Fi del vehículo esté encendido.',
+        '请确保车载 Wi-Fi 路由器已打开。',
+        '車のWi-Fiルーターがオンになっていることを確認してください。'),
+    'Car Wi-Fi': ('Wi-Fi de la voiture', 'Wi-Fi del vehículo', '车载 Wi-Fi', '車のWi-Fi'),
 }

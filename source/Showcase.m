@@ -19,7 +19,6 @@
 #import <CoreMedia/CoreMedia.h>
 #import <Security/Security.h>
 #include "compat.h"
-#include "hotspot_ios8.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -28,6 +27,7 @@
 #include <sys/sysctl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <errno.h>
@@ -219,6 +219,9 @@ static void sc_open_url(NSURL *url) {
 #define SOCK_PATH         "/tmp/ipadplay.sock"   /* IPC socket — kept for compat with carplay_services */
 #define BLUETOOTHD_PLIST  "/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"
 #define BT_READY_PATH     "/tmp/showcase_bt_ready"
+/* Our pid while a CarPlay session is live (CarHome shows the last CarPlay
+ * screen only then). The pid lets it ignore a file a crash left behind. */
+#define SESSION_PATH      "/tmp/showcase_session"
 /* carplay_bt waits for this before calling the iPhone (see carplay_bt.m). */
 #define NET_READY_PATH    "/tmp/showcase_net_ready"
 #define BLUETOOL_PLIST    "/System/Library/LaunchDaemons/com.apple.BlueTool.plist"
@@ -261,7 +264,7 @@ static void sc_open_url(NSURL *url) {
 #define SVC_HELPER_NAME   "carplay_services"
 #endif
 #define AP_INTERFACE      "bridge100"
-#define AP_INTERFACE_IOS8 "ap1"
+#define AP_INTERFACE_IOS8 "en0"   /* iOS 8 joins the car's Wi-Fi router */
 #define PHONE_CANVAS_W    1024.0
 #define PHONE_CANVAS_H    768.0
 #define BTSTACK_PREFS_DIR "/var/mobile/Library/Preferences"
@@ -1269,11 +1272,10 @@ static void showcase_set_held_networks(NSArray<NSString *> *ssids) {
 static BOOL showcase_is_ios8(void);
 
 /* Leaves the joined network and pauses it for the session. On iOS 8 it also
- * pauses every other saved network: the hotspot shares the radio, and each
- * failed auto-join flips the country code (XZ, AE, DE). Under XZ channel 36
- * is not allowed, so the hotspot stops beaconing and the phone loses it.
- * Returns the network that was left, or nil when none was joined. */
-static NSString *showcase_hold_other_wifi(void) {
+ * pauses every other saved network so the iPad auto-joins only the car's
+ * Wi-Fi (keep) and doesn't wander back to the home network in the driveway.
+ * keep is never left or paused. Returns the network that was left, or nil. */
+static NSString *showcase_hold_other_wifi(NSString *keep) {
     void *manager = showcase_wifi_manager();
     CFArrayRef (*copyDevices)(void *) =
         showcase_mobilewifi_symbol("WiFiManagerClientCopyDevices");
@@ -1303,7 +1305,10 @@ static NSString *showcase_hold_other_wifi(void) {
     if (network) {
         CFStringRef name = ssidOf(network);
         ssid = name ? [(__bridge NSString *)name copy] : nil;
-        if (ssid.length) {
+        if ([ssid isEqualToString:keep]) {
+            ip_log("[RADIO] already on '%s'", ssid.UTF8String);
+            ssid = nil;
+        } else if (ssid.length) {
             if (![held containsObject:ssid]) [held addObject:ssid];
             disable(manager, network);
             int rc = disassociate(device);
@@ -1324,6 +1329,7 @@ static NSString *showcase_hold_other_wifi(void) {
             NSString *savedSSID = name ? (__bridge NSString *)name : nil;
             /* One the user turned off stays theirs; only auto-join ones are held. */
             if (!savedSSID.length || [held containsObject:savedSSID] ||
+                [savedSSID isEqualToString:keep] ||
                 (isEnabled && !isEnabled(saved))) continue;
             disable(manager, saved);
             [held addObject:[savedSSID copy]];
@@ -1338,15 +1344,6 @@ static NSString *showcase_hold_other_wifi(void) {
 static void showcase_release_other_wifi(const char *reason) {
     NSArray<NSString *> *held = showcase_held_networks();
     if (!held.count) return;
-    /* On iOS 8 the hotspot is a softAP this process brought up on the radio.
-     * Re-enabling the joined network would make the station re-associate and
-     * tear the AP (and the CarPlay link) down, so keep it paused until an
-     * explicit stop. */
-    if (showcase_is_ios8() && ios8_ap_is_up()) {
-        ip_log("[RADIO] keeping %s paused while the AP is up (%s)",
-               [held componentsJoinedByString:@", "].UTF8String, reason);
-        return;
-    }
     void *manager = showcase_wifi_manager();
     CFArrayRef (*copyNetworks)(void *) =
         showcase_mobilewifi_symbol("WiFiManagerClientCopyNetworks");
@@ -1489,18 +1486,47 @@ static id showcase_mis_manager(void) {
     return manager;
 }
 
-/* iOS 8 has no misd hotspot and no bridge100; Showcase brings the AP up
- * itself through the driver's virtual-interface ioctls (hotspot_ios8.c). */
+/* iOS 8 has no usable hotspot on a Wi-Fi-only iPad, so the iPad and the
+ * iPhone both join a Wi-Fi router in the car (the network saved in Settings
+ * > Wi-Fi). A 169.254 address means the router's DHCP never answered. */
 static BOOL en0_has_ipv4(void) {
     struct ifaddrs *ifa = NULL, *cur;
     if (getifaddrs(&ifa) != 0) return NO;
     BOOL found = NO;
     for (cur = ifa; cur != NULL; cur = cur->ifa_next) {
         if (!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET) continue;
-        if (cur->ifa_name && strcmp(cur->ifa_name, "en0") == 0) { found = YES; break; }
+        if (!cur->ifa_name || strcmp(cur->ifa_name, "en0") != 0) continue;
+        uint32_t addr = ntohl(((struct sockaddr_in *)cur->ifa_addr)->sin_addr.s_addr);
+        if ((addr >> 16) != 0xA9FE) { found = YES; break; }
     }
     freeifaddrs(ifa);
     return found;
+}
+
+static NSString *showcase_current_ssid(void) {
+    void *manager = showcase_wifi_manager();
+    CFArrayRef (*copyDevices)(void *) =
+        showcase_mobilewifi_symbol("WiFiManagerClientCopyDevices");
+    void *(*copyCurrent)(void *) =
+        showcase_mobilewifi_symbol("WiFiDeviceClientCopyCurrentNetwork");
+    CFStringRef (*ssidOf)(void *) =
+        showcase_mobilewifi_symbol("WiFiNetworkGetSSID");
+    if (!manager || !copyDevices || !copyCurrent || !ssidOf) return nil;
+    CFArrayRef devices = copyDevices(manager);
+    void *device = devices && CFArrayGetCount(devices) > 0
+        ? (void *)CFArrayGetValueAtIndex(devices, 0) : NULL;
+    void *network = device ? copyCurrent(device) : NULL;
+    CFStringRef name = network ? ssidOf(network) : NULL;
+    NSString *ssid = name ? [(__bridge NSString *)name copy] : nil;
+    if (network) CFRelease(network);
+    if (devices) CFRelease(devices);
+    return ssid;
+}
+
+/* On the car's router with an address, so the iPhone can meet us there. */
+static BOOL showcase_on_car_wifi(void) {
+    NSString *car = [[NSUserDefaults standardUserDefaults] stringForKey:@"apSSID"];
+    return car.length && en0_has_ipv4() && [showcase_current_ssid() isEqualToString:car];
 }
 
 static BOOL showcase_is_ios8(void) {
@@ -1515,7 +1541,7 @@ static const char *showcase_ap_name(void) {
 }
 
 static int showcase_hotspot_state(void) {
-    if (showcase_is_ios8()) return ios8_ap_is_up() ? MIS_STATE_ON : MIS_STATE_OFF;
+    if (showcase_is_ios8()) return showcase_on_car_wifi() ? MIS_STATE_ON : MIS_STATE_OFF;
     id manager = showcase_mis_manager();
     if (!manager) return -1;
     int state = -1, reason = -1;
@@ -1526,19 +1552,13 @@ static int showcase_hotspot_state(void) {
 
 static BOOL showcase_set_hotspot(BOOL on) {
     if (showcase_is_ios8()) {
-        if (!on) { ios8_ap_stop(); return YES; }
+        /* The router stays up on its own; leaving it would only drop us. */
+        if (!on) return YES;
+        /* Pausing every other saved network makes iOS auto-join the car's. */
         NSString *ssid = [[NSUserDefaults standardUserDefaults] stringForKey:@"apSSID"];
-        NSString *pass = [[NSUserDefaults standardUserDefaults] stringForKey:@"apPassword"];
-        if (ssid.length == 0) ssid = @"Showcase";
-        /* The radio is shared with the joined network: leave it first so the
-         * AP can take a clean non-DFS channel of its own. */
-        if (en0_has_ipv4()) showcase_hold_other_wifi();
-        NSString *dhcpd = [[[NSBundle mainBundle] bundlePath]
-            stringByAppendingPathComponent:@"dhcpd_mini"];
-        int rc = ios8_ap_start(ssid.UTF8String, pass.UTF8String,
-                               dhcpd.fileSystemRepresentation, 36);
-        ip_log("[HOTSPOT] ios8 ap start rc=%d ssid='%s'", rc, ssid.UTF8String);
-        return rc == 0;
+        showcase_hold_other_wifi(ssid);
+        ip_log("[HOTSPOT] waiting to join car Wi-Fi '%s'", ssid.UTF8String);
+        return YES;
     }
     id manager = showcase_mis_manager();
     if (!manager) return NO;
@@ -1571,7 +1591,9 @@ static dispatch_queue_t touch_write_queue(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         g_touch_write_queue = dispatch_queue_create(
-            "com.rostane.showcase.touch-writer", DISPATCH_QUEUE_SERIAL);
+            "com.rostane.showcase.touch-writer",
+            dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     });
     return g_touch_write_queue;
 }
@@ -1634,7 +1656,7 @@ static void send_video_resync_request(void) {
  * ═══════════════════════════════════════════════════════════════ */
 
 static BOOL is_ap_up(void) {
-    if (showcase_is_ios8()) return ios8_ap_is_up() ? YES : NO;
+    if (showcase_is_ios8()) return showcase_on_car_wifi();
     struct ifaddrs *ifa = NULL, *cur;
     if (getifaddrs(&ifa) != 0) return NO;
     BOOL up = NO;
@@ -1857,9 +1879,15 @@ static pid_t spawn_daemon(const char *path, char *const argv[], const char *logf
     pid_t pid = 0;
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    /* Keep the last run's log: a helper that died mid-session is the one
-     * worth reading, and the automatic restart would otherwise wipe it. */
-    char previous[PATH_MAX];
+    /* Keep the last runs' logs: a helper that died mid-session is the one
+     * worth reading, and the automatic restart would otherwise wipe it. .prev is the newest, then .prev2 ... .prev8. */
+    char previous[PATH_MAX], older[PATH_MAX];
+    for (int g = 8; g > 1; g--) {
+        snprintf(older, sizeof(older), "%s.prev%d", logfile, g);
+        if (g == 2) snprintf(previous, sizeof(previous), "%s.prev", logfile);
+        else snprintf(previous, sizeof(previous), "%s.prev%d", logfile, g - 1);
+        rename(previous, older);
+    }
     snprintf(previous, sizeof(previous), "%s.prev", logfile);
     rename(logfile, previous);
     posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
@@ -2295,6 +2323,11 @@ static NSString *validateSSID(NSString *ssid) {
     BOOL _haveSequence;
     uint16_t _lastSequence;
     uint64_t _lastRenderReportNanos;
+    uint64_t _startHostTicks;
+    BOOL _haveSendClock;
+    uint32_t _firstTimestamp;
+    double _sendClockTicks;
+    double _maxIpcLagMs;
 }
 - (instancetype)initWithStreamType:(uint32_t)streamType;
 - (BOOL)configureFormat:(uint64_t)formatMask
@@ -2302,11 +2335,13 @@ static NSString *validateSSID(NSString *ssid) {
                latency:(uint32_t)latencyMs;
 - (void)enqueuePacket:(const uint8_t *)bytes
                length:(uint32_t)length
-             sequence:(uint16_t)sequence;
+             sequence:(uint16_t)sequence
+            timestamp:(uint32_t)timestamp
+              arrival:(uint64_t)arrivalTicks;
 - (void)completedBuffer:(AudioQueueBufferRef)buffer
                forQueue:(AudioQueueRef)queue;
 - (void)reportPlaybackTimeForQueue:(AudioQueueRef)queue;
-- (void)setPlaybackPaused:(BOOL)paused;
+- (void)setPlaybackPaused:(BOOL)paused startHostTicks:(uint64_t)startTicks;
 - (void)flushBufferedAudio;
 - (void)stop;
 @end
@@ -2354,11 +2389,61 @@ static OSStatus carplay_aac_input_callback(
     return noErr;
 }
 
+static double carplay_host_ticks_per_second(void) {
+    static mach_timebase_info_data_t timebase;
+    if (!timebase.denom) mach_timebase_info(&timebase);
+    return 1e9 * timebase.denom / timebase.numer;
+}
+
+/* Time from the queue rendering a sample to it leaving the jack, in host ticks. */
+static uint64_t carplay_audio_output_latency_ticks(void) {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    double seconds = session.outputLatency + session.IOBufferDuration;
+    return (uint64_t)(seconds * carplay_host_ticks_per_second());
+}
+
 @implementation CarPlayAudioPlayer
 
 - (instancetype)initWithStreamType:(uint32_t)streamType {
     if ((self = [super init])) _streamType = streamType;
     return self;
+}
+
+/* Starts or resumes the queue so the next sample is heard at _startHostTicks,
+ * the time SETRATE promised the sender. Video is synced to that promise. */
+- (OSStatus)startQueue {
+    UInt32 preparedFrames = 0;
+    if (!_started) AudioQueuePrime(_audioQueue, 0, &preparedFrames);
+    uint64_t latency = carplay_audio_output_latency_ticks();
+    uint64_t now = mach_absolute_time();
+    AudioTimeStamp at;
+    memset(&at, 0, sizeof(at));
+    BOOL scheduled = _startHostTicks > now + latency;
+    if (scheduled) {
+        at.mHostTime = _startHostTicks - latency;
+        at.mFlags = kAudioTimeStampHostTimeValid;
+    }
+    double leadMs = scheduled
+        ? (double)(at.mHostTime - now) * 1000.0 /
+              carplay_host_ticks_per_second()
+        : 0.0;
+    OSStatus status = AudioQueueStart(_audioQueue, scheduled ? &at : NULL);
+    if (_startHostTicks && !scheduled) {
+        ip_log("audio stream %u started %.0f ms late",
+               _streamType,
+               (double)(now + latency - _startHostTicks) * 1000.0 /
+                   carplay_host_ticks_per_second());
+    }
+    _startHostTicks = 0;
+    if (status == noErr) {
+        _started = YES;
+        _paused = NO;
+    }
+    ip_log("audio stream %u start status=%d primed=%u queued=%lu %s in %.0f ms",
+           _streamType, (int)status, preparedFrames,
+           (unsigned long)_queuedPackets,
+           scheduled ? "scheduled" : "asap", leadMs);
+    return status;
 }
 
 - (BOOL)configureFormat:(uint64_t)formatMask
@@ -2523,25 +2608,20 @@ static OSStatus carplay_aac_input_callback(
     _isPCM = isPCM || _decodeAACToPCM;
     _queuedPackets = 0;
     /*
-     * MainHighAudio is a jitter-buffered media stream. The sender asked for
-     * one second of latency in every observed Spotify SETUP, but starting
-     * after the old six-packet floor left only 139 ms at 44.1 kHz. Video
-     * bursts on the shared IPC path routinely exceed that and drained the
-     * queue. Other stream types retain the proven six-packet start.
+     * MainHighAudio (102) is scheduled instead: each sample must be heard
+     * latencyMs after the sender sent it, and the sender delays video by the
+     * same amount. Waiting for latencyMs of packets and then starting ASAP
+     * (the old way) left audio 0.5-0.9 s behind video. The scheduled start
+     * still leaves latencyMs of buffer, so the six-packet gate is enough.
      */
     _requiredStartPackets = 6;
-    if (_streamType == 102 && latencyMs > 0 &&
-        sampleRate > 0 && _framesPerPacket > 0) {
-        double requestedPackets =
-            ((double)latencyMs * sampleRate) /
-            (1000.0 * (double)_framesPerPacket);
-        _requiredStartPackets =
-            MAX((NSUInteger)6, (NSUInteger)ceil(requestedPackets));
-    }
     _outstandingBuffers = 0;
     _queueDrainCount = 0;
     _started = NO;
-    _paused = NO;
+    /* Buffered audio waits for SETRATE rate=1. Starting on the first six
+     * packets ran the queue before the anchor we promise the sender, so the
+     * first play of a video was out of sync and the scheduled start ignored. */
+    _paused = _streamType == 103;
     _haveSequence = NO;
     _lastRenderReportNanos = 0;
     ip_log("audio stream %u configured format=0x%llx %.0fHz/%uch "
@@ -2553,13 +2633,54 @@ static OSStatus carplay_aac_input_callback(
     return YES;
 }
 
+/* Estimate when the sender sent the first queued sample: the packet that
+ * arrived with the least delay, minus how far its timestamp is past the first
+ * one. Packets come in ~400 ms Wi-Fi bursts, so later ones only lower it. */
+- (void)trackSendClock:(uint32_t)timestamp arrival:(uint64_t)arrivalTicks {
+    double ticksPerSecond = carplay_host_ticks_per_second();
+    double now = (double)arrivalTicks;
+    if (!_haveSendClock) {
+        _haveSendClock = YES;
+        _firstTimestamp = timestamp;
+        _sendClockTicks = now;
+    }
+    double sent = now - (double)(int32_t)(timestamp - _firstTimestamp) /
+                            _sampleRate * ticksPerSecond;
+    if (sent < _sendClockTicks) _sendClockTicks = sent;
+    _startHostTicks = (uint64_t)(_sendClockTicks +
+                                 _latencyMs / 1000.0 * ticksPerSecond);
+}
+
 - (void)enqueuePacket:(const uint8_t *)bytes
                length:(uint32_t)length
-             sequence:(uint16_t)sequence {
+             sequence:(uint16_t)sequence
+            timestamp:(uint32_t)timestamp
+              arrival:(uint64_t)arrivalTicks {
     if (!_audioQueue || !bytes || length == 0) return;
     if (_haveSequence && sequence != (uint16_t)(_lastSequence + 1)) {
+        int16_t missing = (int16_t)(sequence - _lastSequence - 1);
         ip_log("audio stream %u RTP gap expected=%u got=%u",
                _streamType, (uint16_t)(_lastSequence + 1), sequence);
+        if (missing < 0) return; /* late or duplicate: its slot has played */
+        /* Lost UDP packets: play silence in their slot. Skipping them pulled
+         * the rest of the stream ahead of its schedule and off the sender's
+         * timeline, and the queue then ran dry on every burst. */
+        if (_decodeAACToPCM && missing <= 64) {
+            UInt32 bytesPerPacket = _framesPerPacket * _decodedBytesPerFrame;
+            for (int16_t i = 0; i < missing; i++) {
+                AudioQueueBufferRef silence = NULL;
+                if (AudioQueueAllocateBuffer(_audioQueue, bytesPerPacket,
+                                             &silence) != noErr) break;
+                memset(silence->mAudioData, 0, bytesPerPacket);
+                silence->mAudioDataByteSize = bytesPerPacket;
+                if (AudioQueueEnqueueBuffer(_audioQueue, silence, 0,
+                                            NULL) != noErr) {
+                    AudioQueueFreeBuffer(_audioQueue, silence);
+                    break;
+                }
+                __sync_add_and_fetch(&_outstandingBuffers, 1);
+            }
+        }
     }
     _lastSequence = sequence;
     _haveSequence = YES;
@@ -2641,24 +2762,25 @@ static OSStatus carplay_aac_input_callback(
         return;
     }
 
-    int32_t outstanding =
-        __sync_add_and_fetch(&_outstandingBuffers, 1);
+    __sync_add_and_fetch(&_outstandingBuffers, 1);
     _queuedPackets++;
+    if (_streamType == 102 && _latencyMs > 0 && !_started)
+        [self trackSendClock:timestamp arrival:arrivalTicks];
+    /* Gate on packets queued since the last flush. _outstandingBuffers goes
+     * negative after AudioQueueReset (late callbacks), which held back the
+     * start while dozens of packets sat ready. */
     if (!_started && !_paused &&
-        outstanding >= (int32_t)_requiredStartPackets) {
-        UInt32 preparedFrames = 0;
-        AudioQueuePrime(_audioQueue, 0, &preparedFrames);
-        status = AudioQueueStart(_audioQueue, NULL);
-        _started = status == noErr;
-        if (_started) _paused = NO;
-        ip_log("audio stream %u playback start status=%d primed=%u "
-               "buffered=%d/%lu",
-               _streamType, (int)status, preparedFrames, outstanding,
-               (unsigned long)_requiredStartPackets);
+        _queuedPackets >= _requiredStartPackets) {
+        [self startQueue];
     }
+    double ipcLagMs = (double)(mach_absolute_time() - arrivalTicks) *
+                      1000.0 / carplay_host_ticks_per_second();
+    if (ipcLagMs > _maxIpcLagMs) _maxIpcLagMs = ipcLagMs;
     if ((_queuedPackets % 500) == 0) {
-        ip_log("audio stream %u live packets=%lu",
-               _streamType, (unsigned long)_queuedPackets);
+        ip_log("audio stream %u live packets=%lu ipcLag=%.0fms max=%.0fms",
+               _streamType, (unsigned long)_queuedPackets, ipcLagMs,
+               _maxIpcLagMs);
+        _maxIpcLagMs = 0;
     }
 }
 
@@ -2676,7 +2798,7 @@ static OSStatus carplay_aac_input_callback(
     AudioQueueFreeBuffer(queue, buffer);
 }
 
-- (void)setPlaybackPaused:(BOOL)paused {
+- (void)setPlaybackPaused:(BOOL)paused startHostTicks:(uint64_t)startTicks {
     if (!_audioQueue) return;
 
     if (paused) {
@@ -2690,18 +2812,13 @@ static OSStatus carplay_aac_input_callback(
     }
 
     _paused = NO;
-    OSStatus status = noErr;
-    UInt32 preparedFrames = 0;
-    if (_started) {
-        status = AudioQueueStart(_audioQueue, NULL);
-    } else if (_outstandingBuffers >= (int32_t)_requiredStartPackets) {
-        AudioQueuePrime(_audioQueue, 0, &preparedFrames);
-        status = AudioQueueStart(_audioQueue, NULL);
-        _started = status == noErr;
+    _startHostTicks = startTicks;
+    if (_started || _queuedPackets >= _requiredStartPackets) {
+        [self startQueue];
+    } else {
+        ip_log("audio stream %u resume waiting for packets queued=%lu",
+               _streamType, (unsigned long)_queuedPackets);
     }
-    ip_log("audio stream %u resume status=%d started=%d queued=%lu primed=%u",
-           _streamType, (int)status, (int)_started,
-           (unsigned long)_queuedPackets, preparedFrames);
 }
 
 - (void)flushBufferedAudio {
@@ -2719,6 +2836,8 @@ static OSStatus carplay_aac_input_callback(
     _queuedPackets = 0;
     _haveSequence = NO;
     _lastRenderReportNanos = 0;
+    _startHostTicks = 0;
+    _haveSendClock = NO;
     OSStatus status = AudioQueueReset(_audioQueue);
     _outstandingBuffers = 0;
     if (_audioConverter) AudioConverterReset(_audioConverter);
@@ -2748,8 +2867,9 @@ static OSStatus carplay_aac_input_callback(
 
     int64_t sampleTime = (int64_t)llround(audioTime.mSampleTime);
     uint64_t hostTicks =
-        (audioTime.mFlags & kAudioTimeStampHostTimeValid)
-            ? audioTime.mHostTime : mach_absolute_time();
+        ((audioTime.mFlags & kAudioTimeStampHostTimeValid)
+            ? audioTime.mHostTime : mach_absolute_time()) +
+        carplay_audio_output_latency_ticks();
     uint8_t payload[20] = {0};
     memcpy(payload, &_streamType, 4);
     memcpy(payload + 4, &sampleTime, 8);
@@ -2785,6 +2905,8 @@ static OSStatus carplay_aac_input_callback(
     _queuedPackets = 0;
     _haveSequence = NO;
     _lastRenderReportNanos = 0;
+    _startHostTicks = 0;
+    _haveSendClock = NO;
 }
 
 - (void)dealloc {
@@ -3476,7 +3598,6 @@ static BOOL showcase_open_app(NSString *bundleID) {
 @property (nonatomic, strong) UIButton *primaryButton;     /* Start CarPlay / Back to CarPlay / Open Settings */
 @property (nonatomic, strong) UIButton *phoneButton;       /* Choose iPhone */
 @property (nonatomic, strong) UIButton *secondaryButton;   /* Cancel / Disconnect */
-@property (nonatomic, strong) UIButton *fixButton;         /* Fix Hotspot, while waiting */
 @property (nonatomic, strong) UIButton *dashSettingsButton;
 @property (nonatomic, strong) UILabel  *settingsHint;
 @property (nonatomic, strong) UILabel  *versionLabel;
@@ -3509,8 +3630,6 @@ static BOOL showcase_open_app(NSString *bundleID) {
 @property (nonatomic, assign) BOOL keepHotspotOnStop;
 /* The car turned off (Ignition): quit once the stop is done. */
 @property (nonatomic, assign) BOOL quitAfterStop;
-/* Fix Hotspot was tapped once; the next tap restarts the iPad. */
-@property (nonatomic, assign) BOOL confirmingFix;
 
 /* Lifecycle */
 @property (nonatomic, assign) UIBackgroundTaskIdentifier bgTask;
@@ -3717,6 +3836,8 @@ static BOOL showcase_open_app(NSString *bundleID) {
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:HOTSPOT_OWNED_KEY];
         ip_log("[HOTSPOT] turned off the hotspot Showcase started");
     }
+    /* A drop kept the home network paused; give it back for the night. */
+    showcase_release_other_wifi("ignition stop");
     /* On iOS 8 bluetoothd can't be loaded again once Showcase has unloaded
      * it, so airplane mode can't switch the chip off. Left on, it keeps a
      * link to the iPhone all night, and the iPhone then refuses the next
@@ -4062,7 +4183,6 @@ static pid_t reusable_baa_broker(void) {
     self.primaryButton = [self dashboardButton:YES action:@selector(primaryTapped)];
     self.phoneButton = [self dashboardButton:NO action:@selector(phoneTapped)];
     self.secondaryButton = [self dashboardButton:NO action:@selector(secondaryTapped)];
-    self.fixButton = [self dashboardButton:NO action:@selector(fixHotspotTapped)];
     self.dashSettingsButton = [self dashboardButton:NO action:@selector(settingsTapped)];
     [self.dashSettingsButton setTitle:L(@"Settings") forState:UIControlStateNormal];
     self.settingsHint = [self dashboardLabel];
@@ -4143,7 +4263,7 @@ static pid_t reusable_baa_broker(void) {
     self.headlineLabel.font = [UIFont systemFontOfSize:(phone ? 22 : 30) weight:UIFontWeightSemibold];
     self.hintLabel.font = [UIFont systemFontOfSize:(phone ? 14 : 16) weight:UIFontWeightRegular];
     for (UIButton *b in @[self.primaryButton, self.phoneButton, self.secondaryButton,
-                          self.fixButton, self.dashSettingsButton])
+                          self.dashSettingsButton])
         b.titleLabel.font = [UIFont systemFontOfSize:(phone ? 16 : 18)
             weight:(b == self.primaryButton ? UIFontWeightSemibold : UIFontWeightMedium)];
 
@@ -4178,7 +4298,6 @@ static pid_t reusable_baa_broker(void) {
         add(self.primaryButton, innerW, btnH, 12);
         add(self.phoneButton, innerW, smallBtnH, 12);
         add(self.secondaryButton, innerW, smallBtnH, 12);
-        add(self.fixButton, innerW, smallBtnH, 12);
         CGFloat total = 0;
         for (NSUInteger i = 0; i < items.count; i++) {
             total += [items[i][2] doubleValue];
@@ -4211,7 +4330,7 @@ static pid_t reusable_baa_broker(void) {
         view.frame = CGRectMake(cardX + pad, y, width, height);
         y += height + [item[3] doubleValue];
     }
-    for (UIButton *b in @[self.primaryButton, self.phoneButton, self.secondaryButton, self.fixButton])
+    for (UIButton *b in @[self.primaryButton, self.phoneButton, self.secondaryButton])
         b.layer.cornerRadius = b.bounds.size.height / 2.0;
 
     /* Settings column */
@@ -4273,6 +4392,11 @@ static pid_t reusable_baa_broker(void) {
 - (void)transitionTo:(ShowcaseState)s {
     ShowcaseState old = self.state;
     self.state = s;
+    if (s == StateActive && old != StateActive)
+        [[NSString stringWithFormat:@"%d\n", getpid()] writeToFile:@SESSION_PATH atomically:YES
+                                                         encoding:NSUTF8StringEncoding error:NULL];
+    else if (s != StateActive && old == StateActive)
+        unlink(SESSION_PATH);
 
     if (s == StateAwaitingPhone && old != StateAwaitingPhone) {
         ip_log("[HANDOFF] Awaiting sender; CarPlay should perform Wi-Fi association through iAP2 handoff");
@@ -4388,9 +4512,6 @@ static pid_t reusable_baa_broker(void) {
     NSString *phoneName = phoneAddress ? showcase_iphone_name(phoneAddress) : nil;
     NSString *headline = nil, *hint = nil, *primary = nil, *secondary = nil;
     BOOL choosePhone = YES;
-    /* Only while waiting on the hotspot or the iPhone, where a stuck AP shows. */
-    BOOL offerFix = showcase_is_ios8() &&
-        (self.state == StateAwaitingAP || self.state == StateAwaitingPhone);
 
     switch (self.state) {
         case StateIdle:
@@ -4420,7 +4541,18 @@ static pid_t reusable_baa_broker(void) {
             break;
 
         case StateAwaitingAP:
-            if (!self.hotspotManual) {
+            if (showcase_is_ios8()) {
+                NSString *ssid = self.cars.apSSID;
+                if (!self.hotspotManual) {
+                    headline = [NSString stringWithFormat:L(@"Joining %@"), ssid];
+                    self.spinner.hidden = NO;
+                    [self.spinner startAnimating];
+                } else {
+                    headline = [NSString stringWithFormat:L(@"Join %@ in Wi-Fi Settings"), ssid];
+                    hint = L(@"Make sure the car's Wi-Fi router is on.");
+                    primary = L(@"Open Settings");
+                }
+            } else if (!self.hotspotManual) {
                 headline = L(@"Starting Personal Hotspot");
                 self.spinner.hidden = NO;
                 [self.spinner startAnimating];
@@ -4487,12 +4619,6 @@ static pid_t reusable_baa_broker(void) {
     self.hintLabel.hidden = hint == nil;
     [self setDashboardButton:self.primaryButton title:primary];
     [self setDashboardButton:self.secondaryButton title:secondary];
-    if (!offerFix) self.confirmingFix = NO;
-    [self setDashboardButton:self.fixButton title:!offerFix ? nil
-        : self.confirmingFix ? L(@"Tap Again to Restart iPad") : L(@"Fix Hotspot")];
-    [self.fixButton setTitleColor:self.confirmingFix
-        ? [UIColor colorWithRed:1.0 green:0.42 blue:0.38 alpha:1] : [UIColor whiteColor]
-                         forState:UIControlStateNormal];
     [self setDashboardButton:self.phoneButton title:!choosePhone ? nil
         : phoneName ? [NSString stringWithFormat:@"%@ · %@", L(@"Choose iPhone"), phoneName]
                     : L(@"Choose iPhone")];
@@ -4526,32 +4652,6 @@ static pid_t reusable_baa_broker(void) {
 
 - (void)phoneTapped { [self presentSettingsPage:@"iphones"]; }
 
-/* Once the driver has rejected the AP's RSN setup, every WPA handshake
- * times out (deauth reason 15) and the phone never gets on. Rebuilding the AP
- * and power cycling Wi-Fi both leave it that way; only a restart clears it.
- * The first tap asks, the second restarts the iPad. */
-- (void)fixHotspotTapped {
-    if (!self.confirmingFix) {
-        self.confirmingFix = YES;
-        [self renderState];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (!self.confirmingFix) return;
-            self.confirmingFix = NO;
-            [self renderState];
-        });
-        return;
-    }
-    self.confirmingFix = NO;
-    ip_log("[HOTSPOT] Fix Hotspot confirmed; restarting the iPad");
-    [self renderState];
-    dispatch_async(self.bgQueue, ^{
-        const char *launchctl = launchctl_path();
-        char *rebootArgv[] = { (char *)"launchctl", (char *)"reboot", NULL };
-        if (launchctl) run_blocking(launchctl, rebootArgv);
-        ip_log("[HOTSPOT] WARNING: restart did not happen");
-    });
-}
 - (void)settingsTapped { [self presentSettingsPage:nil]; }
 
 /* Picks the iPhone that Bluetooth pages; nil waits for a new one to pair.
@@ -4694,7 +4794,6 @@ static pid_t reusable_baa_broker(void) {
             else if ([action hasPrefix:@"secondary"]) [self secondaryTapped];
             else if ([action hasPrefix:@"chrome"]) [self showChrome];
             else if ([action hasPrefix:@"pair"]) [self chooseIphone:nil];
-            else if ([action hasPrefix:@"fix"]) [self fixHotspotTapped];
             else if ([action hasPrefix:@"choose:"]) [self chooseIphone:[action substringFromIndex:7]];
             else if ([action hasPrefix:@"launch:"]) showcase_open_app([action substringFromIndex:7]);
             else if ([action hasPrefix:@"icon:"]) {
@@ -4752,7 +4851,7 @@ static pid_t reusable_baa_broker(void) {
     ip_log("startFlow: car='%s' ssid='%s'",
            [self.cars.selected.name UTF8String],
            [self.cars.apSSID UTF8String]);
-    /* On iOS 8 Showcase names its own access point, so the device name
+    /* On iOS 8 the car's router names the network, so the device name
      * does not matter there. */
     NSString *deviceName = showcase_is_ios8() ? nil : hotspot_name();
     if (deviceName && ![deviceName isEqualToString:self.cars.apSSID])
@@ -4760,11 +4859,10 @@ static pid_t reusable_baa_broker(void) {
                deviceName.UTF8String, self.cars.apSSID.UTF8String);
     self.bluetoothHandedOff = NO;
     [self resetConnectProgress];
-    if ([[NSUserDefaults standardUserDefaults] boolForKey:DEDICATED_RADIO_KEY]) {
-        /* Same queue as the access point, so it's off the joined network
-         * before the AP starts its settle wait. */
-        dispatch_async(showcase_is_ios8() ? self.apQueue : self.bgQueue,
-                       ^{ showcase_hold_other_wifi(); });
+    /* iOS 8 holds the other networks itself when it joins the car's Wi-Fi. */
+    if (!showcase_is_ios8() &&
+        [[NSUserDefaults standardUserDefaults] boolForKey:DEDICATED_RADIO_KEY]) {
+        dispatch_async(self.bgQueue, ^{ showcase_hold_other_wifi(nil); });
     }
     [[NSUserDefaults standardUserDefaults] setBool:NO forKey:HOTSPOT_OWNED_KEY];
     self.hotspotManual = NO;
@@ -4880,13 +4978,6 @@ static pid_t reusable_baa_broker(void) {
 }
 
 - (void)beginAWDLSuppression {
-    /* On iOS 8 the driver tears AWDL down by itself when the softAP starts
-     * ("Tearing down AWDL before bringing up softAP"), so forcing awdl0 down
-     * every 10 s only adds churn under a live AP. */
-    if (showcase_is_ios8()) {
-        ip_log("AWDL left alone on iOS 8");
-        return;
-    }
     if (__sync_bool_compare_and_swap(&g_awdl_suppressed, 0, 1)) {
         awdl_suppress(YES);
         ip_log("AWDL suppressed for the duration of the session");
@@ -5439,21 +5530,16 @@ static pid_t reusable_baa_broker(void) {
         dispatch_sync(self.apQueue, ^{});
         if ([[NSUserDefaults standardUserDefaults] boolForKey:HOTSPOT_OWNED_KEY]) {
             showcase_set_hotspot_discovery(NO);
-            if (showcase_is_ios8() && keepAP && ios8_ap_is_up()) {
-                /* The phone dropped the session (screen lock, sleep, app went
-                 * away).  Leave the BSS up for now so the held network stays
-                 * paused and the radio does not churn; the next ios8_ap_start
-                 * tears this stale BSS down and builds a clean one, which is
-                 * what clears the departed STA's RSN state.  Ownership stays
-                 * set so an explicit Stop still tears the AP down. */
-                ip_log("[HOTSPOT] leaving the AP up for the next rebuild");
-            } else {
-                showcase_set_hotspot(NO);
-                [[NSUserDefaults standardUserDefaults] removeObjectForKey:HOTSPOT_OWNED_KEY];
-                ip_log("[HOTSPOT] turned off the hotspot Showcase started");
-            }
+            showcase_set_hotspot(NO);
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:HOTSPOT_OWNED_KEY];
+            if (!showcase_is_ios8()) ip_log("[HOTSPOT] turned off the hotspot Showcase started");
         }
-        showcase_release_other_wifi("CarPlay stopped");
+        /* The phone dropped the session and will be back: stay on the car's
+         * Wi-Fi instead of letting the iPad roam to a home network meanwhile. */
+        if (showcase_is_ios8() && keepAP)
+            ip_log("[RADIO] keeping other Wi-Fi paused for the reconnect");
+        else
+            showcase_release_other_wifi("CarPlay stopped");
 
         dispatch_async(dispatch_get_main_queue(), ^{
             AVSampleBufferDisplayLayer *layer = (AVSampleBufferDisplayLayer *)self.videoView.layer;
@@ -5537,6 +5623,10 @@ static pid_t reusable_baa_broker(void) {
 }
 
 - (void)openHotspotSettings {
+    if (showcase_is_ios8()) {
+        sc_open_url([NSURL URLWithString:@"prefs:root=WIFI"]);
+        return;
+    }
     NSURL *u = [NSURL URLWithString:@"App-Prefs:root=INTERNET_TETHERING"];
     UIApplication *a = [UIApplication sharedApplication];
     if ([a canOpenURL:u]) {
@@ -5555,6 +5645,8 @@ static pid_t reusable_baa_broker(void) {
  * ─────────────────────────────────────────────────────────────── */
 
 - (void)showWifiSetup {
+    /* The rename steps are for a hotspot; on iOS 8 just ask for the router. */
+    if (showcase_is_ios8()) { [self presentSettingsPage:@"hotspot"]; return; }
     WifiSetupViewController *vc = [[WifiSetupViewController alloc] init];
     vc.appDelegate = self;
     vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
@@ -5588,7 +5680,7 @@ static NSString *hotspot_name(void) {
 /* Called by WifiSetupViewController when the user taps "Set credentials".
  * This is a focused alert prompt for SSID + password. */
 - (void)promptForCredentialsFromController:(UIViewController *)host {
-    NSString *deviceName = hotspot_name();
+    NSString *deviceName = showcase_is_ios8() ? nil : hotspot_name();
     NSString *currentSSID = self.cars.apSSID.length ? self.cars.apSSID : (deviceName ?: @"");
     NSString *currentPass = self.cars.apPassword ?: @"";
 
@@ -6154,11 +6246,11 @@ static NSString *hotspot_name(void) {
         ip_log("bind: %s", strerror(errno));
         close(fd); return NO;
     }
-    chmod(SOCK_PATH, 0777);
+    chmod(SOCK_PATH, 0600); /* both ends run as root */
     listen(fd, 1);
     self.listenFd = fd;
     ip_log("IPC listening on %s", SOCK_PATH);
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{ [self ipcAcceptLoop]; });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ [self ipcAcceptLoop]; });
     return YES;
 }
 
@@ -6169,6 +6261,10 @@ static NSString *hotspot_name(void) {
         int noSigPipe = 1;
         setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE,
                    &noSigPipe, sizeof(noSigPipe));
+        /* Room for a whole IDR; the default is 8 KB. */
+        int receiveBuffer = 512 * 1024;
+        setsockopt(c, SOL_SOCKET, SO_RCVBUF,
+                   &receiveBuffer, sizeof(receiveBuffer));
         ip_log("services connected");
         self.clientFd = c;
         __sync_add_and_fetch(&g_touch_epoch, 1);
@@ -6187,13 +6283,7 @@ static NSString *hotspot_name(void) {
          * Wi-Fi, and when it fails while connecting. */
         if (self.state != StateIdle && self.state != StateStopping) {
             BOOL wasActive = self.state == StateActive;
-            /* On iOS 8 keep the live BSS across *any* session drop, not only an
-             * active one.  Rebuilding the AP is what makes the driver reject
-             * RSN and breaks every later 4-way handshake, so a drop before the
-             * session reaches active (phone associated, CarPlay handshake
-             * failed) must not cost us the AP either.  A drop while waiting
-             * for the phone would otherwise tear the BSS down and force a
-             * rebuild on the retry. */
+            /* On iOS 8 stay on the car's Wi-Fi across any session drop. */
             if (showcase_is_ios8()) self.keepHotspotOnStop = YES;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (wasActive) {
@@ -6227,6 +6317,7 @@ static bool read_exact(int fd, uint8_t *buf, size_t len) {
     double   latenessMaxMs = 0;
     uint64_t previousSenderTimestamp = 0;
     bool decodeOnlyCatchupActive = false;
+    uint64_t lastTimelineLogNanos = 0;
 
     while (1) {
         uint8_t hdr[5];
@@ -6338,8 +6429,13 @@ static bool read_exact(int fd, uint8_t *buf, size_t len) {
                     (hostAtRead -
                      (senderSeconds + g_video_sender_to_host_offset)) * 1000.0;
             }
-            if (arrivalGapMicros > 50000 || serviceSequence % 300 == 0 ||
-                serviceToAppMs > 20.0) {
+            /* Late frames come in runs; one line per 250 ms keeps the
+             * picture without writing the log on every frame that is behind. */
+            bool lateFrame = arrivalGapMicros > 50000 || serviceToAppMs > 20.0;
+            if (serviceSequence % 300 == 0 ||
+                (lateFrame &&
+                 appReadNanos - lastTimelineLogNanos >= 250 * NSEC_PER_MSEC)) {
+                lastTimelineLogNanos = appReadNanos;
                 ip_log("[VIDEO-TL] seq=%u gap=%.1fms serviceToApp=%.2fms "
                        "decrypt=%.2fms pending=%u rcvWnd=%u srtt=%ums "
                        "rtt=%ums tcpFlags=0x%x sender=%.6fs "
@@ -6353,8 +6449,6 @@ static bool read_exact(int fd, uint8_t *buf, size_t len) {
                        presentationAgeMs,
                        (int)g_video_timing_offset_valid, isIDR ? 1 : 0);
             }
-            const uint8_t *frameBytes =
-                payload + VIDEO_FRAME_METADATA_SIZE;
             size_t frameLength = len - VIDEO_FRAME_METADATA_SIZE;
 
             if (g_video_suspended) {
@@ -6416,16 +6510,14 @@ static bool read_exact(int fd, uint8_t *buf, size_t len) {
                 });
             }
 
+            /* The block buffer takes the malloc'd payload as is, skipping the
+             * metadata, and frees it when the decoder is done with it. */
             CMBlockBufferRef block = NULL;
             OSStatus st = CMBlockBufferCreateWithMemoryBlock(
-                NULL, NULL, frameLength, kCFAllocatorDefault, NULL, 0,
-                frameLength,
-                kCMBlockBufferAssureMemoryNowFlag, &block);
-            if (st == noErr) {
-                CMBlockBufferReplaceDataBytes(frameBytes, block, 0,
-                                              frameLength);
-            }
-            free(payload); payload = NULL;
+                NULL, payload, len, kCFAllocatorMalloc, NULL,
+                VIDEO_FRAME_METADATA_SIZE, frameLength, 0, &block);
+            if (st != noErr) free(payload);
+            payload = NULL;
             if (st != noErr || !block) continue;
 
             /* Schedule on the sender's timeline when it says its timestamps are
@@ -6608,15 +6700,21 @@ static bool read_exact(int fd, uint8_t *buf, size_t len) {
             }
             free(payload);
         } else if (type == MSG_AUDIO_PACKET) {
-            if (len > 12) {
+            if (len > 20) {
                 uint32_t streamType = 0;
                 uint16_t sequence = 0;
+                uint32_t timestamp = 0;
+                uint64_t arrivalTicks = 0;
                 memcpy(&streamType, payload, 4);
                 memcpy(&sequence, payload + 4, 2);
+                memcpy(&timestamp, payload + 8, 4);
+                memcpy(&arrivalTicks, payload + 12, 8);
                 CarPlayAudioPlayer *player = self.audioPlayers[@(streamType)];
-                [player enqueuePacket:payload + 12
-                               length:len - 12
-                             sequence:sequence];
+                [player enqueuePacket:payload + 20
+                               length:len - 20
+                             sequence:sequence
+                            timestamp:timestamp
+                              arrival:arrivalTicks];
             }
             free(payload);
         } else if (type == MSG_AUDIO_CONTROL) {
@@ -6624,12 +6722,14 @@ static bool read_exact(int fd, uint8_t *buf, size_t len) {
                 uint32_t streamType = 0;
                 memcpy(&streamType, payload, 4);
                 uint8_t action = payload[4];
+                uint64_t startTicks = 0;
+                if (len >= 13) memcpy(&startTicks, payload + 5, 8);
                 CarPlayAudioPlayer *player =
                     self.audioPlayers[@(streamType)];
                 if (action == AUDIO_CONTROL_PAUSE) {
-                    [player setPlaybackPaused:YES];
+                    [player setPlaybackPaused:YES startHostTicks:0];
                 } else if (action == AUDIO_CONTROL_RESUME) {
-                    [player setPlaybackPaused:NO];
+                    [player setPlaybackPaused:NO startHostTicks:startTicks];
                 } else if (action == AUDIO_CONTROL_FLUSH) {
                     [player flushBufferedAudio];
                 } else if (action == AUDIO_CONTROL_STOP) {
@@ -7076,7 +7176,7 @@ static BOOL g_settings_hardware_loading = NO;
     if ([page isEqualToString:@"cars"]) return L(@"Cars");
     if ([page isEqualToString:@"iphones"]) return L(@"iPhones");
     if ([page isEqualToString:@"car"]) return self.editingCar ? L(@"Edit Car") : L(@"New Car");
-    if ([page isEqualToString:@"hotspot"]) return L(@"Hotspot");
+    if ([page isEqualToString:@"hotspot"]) return showcase_is_ios8() ? L(@"Car Wi-Fi") : L(@"Hotspot");
     if ([page isEqualToString:@"sound"]) return L(@"Sound");
     if ([page isEqualToString:@"display"]) return L(@"Display");
     if ([page isEqualToString:@"resolution"]) return L(@"Resolution");
@@ -7550,7 +7650,7 @@ static BOOL g_settings_hardware_loading = NO;
             value:phone ? showcase_iphone_name(phone) : @""
             width:w selected:[selected isEqualToString:@"iphones"]
             action:^{ [weakSelf selectSection:@"iphones"]; }] height:52];
-        [card addRow:[self navRow:L(@"Hotspot")
+        [card addRow:[self navRow:showcase_is_ios8() ? L(@"Car Wi-Fi") : L(@"Hotspot")
             value:app.cars.apSSID.length ? app.cars.apSSID : L(@"Not set")
             width:w selected:[selected isEqualToString:@"hotspot"]
             action:^{ [weakSelf selectSection:@"hotspot"]; }] height:52];
@@ -7918,7 +8018,8 @@ static BOOL g_settings_hardware_loading = NO;
     [self showPageMessage:b];
     [self placePill:[self pillButton:L(@"Save") action:@selector(saveHotspot) width:w] builder:b];
 
-    [b card:^(SettingsCard *card) {
+    /* The car's router names its own network; nothing to rename. */
+    if (!showcase_is_ios8()) [b card:^(SettingsCard *card) {
         [card addRow:[self actionRow:[NSString stringWithFormat:L(@"Rename This %@"), showcase_device_noun()]
             color:nil width:w enabled:YES action:^{
             NSURL *u = [NSURL URLWithString:@"App-Prefs:root=General&path=About"];
@@ -7946,7 +8047,7 @@ static BOOL g_settings_hardware_loading = NO;
     if (error) { [self setMessage:error error:YES]; return; }
     [app.cars setAPSSID:ssid password:pass];
     [app renderState];
-    NSString *deviceName = hotspot_name();
+    NSString *deviceName = showcase_is_ios8() ? nil : hotspot_name();
     if (deviceName && ![deviceName isEqualToString:ssid]) {
         [self setMessage:[NSString stringWithFormat:
             L(@"Saved, but this iPad's hotspot is called \u201c%@\u201d. Your iPhone can't join until the names match."),
@@ -8047,7 +8148,8 @@ static BOOL g_settings_hardware_loading = NO;
             }];
         [card addRow:rate height:52];
     }];
-    [b card:^(SettingsCard *card) {
+    /* iOS 8 always rides the car's Wi-Fi, so there is no hotspot to dedicate. */
+    if (!showcase_is_ios8()) [b card:^(SettingsCard *card) {
         UIView *radio = [self switchRow:L(@"Dedicate Wi-Fi to CarPlay") subtitle:nil
             on:[d boolForKey:DEDICATED_RADIO_KEY] width:w
             changed:^(BOOL on) { setter(DEDICATED_RADIO_KEY, on); }];

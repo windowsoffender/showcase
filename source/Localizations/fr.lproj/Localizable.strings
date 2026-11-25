@@ -29,9 +29,12 @@
 "Shows up as %@ in CarPlay on your iPhone." = "Apparaît comme %@ dans CarPlay sur votre iPhone.";
 "On your iPhone go to Settings › General › CarPlay and pick %@." = "Sur votre iPhone, allez dans Réglages › Général › CarPlay et choisissez %@.";
 "Start CarPlay" = "Démarrer CarPlay";
+"Joining %@" = "Connexion à %@";
+"Join %@ in Wi-Fi Settings" = "Rejoignez %@ dans les réglages Wi-Fi";
+"Make sure the car's Wi-Fi router is on." = "Vérifiez que le routeur Wi-Fi de la voiture est allumé.";
+"Open Settings" = "Ouvrir Réglages";
 "Starting Personal Hotspot" = "Activation du partage de connexion";
 "Turn On Personal Hotspot" = "Activez le partage de connexion";
-"Open Settings" = "Ouvrir Réglages";
 "Cancel" = "Annuler";
 "Getting Ready" = "Préparation";
 "Connecting to %@" = "Connexion à %@";
@@ -45,8 +48,6 @@
 "Disconnect" = "Déconnecter";
 "Stopping" = "Arrêt";
 "Wireless CarPlay" = "CarPlay sans fil";
-"Tap Again to Restart iPad" = "Touchez à nouveau pour redémarrer l’iPad";
-"Fix Hotspot" = "Réparer le point d’accès";
 "Choose iPhone" = "Choisir l’iPhone";
 "Bluetooth Hardware Not Supported" = "Matériel Bluetooth non pris en charge";
 "Bluetooth Setup Failed" = "Échec de la configuration Bluetooth";
@@ -80,6 +81,7 @@
 "iPhones" = "iPhone";
 "Edit Car" = "Modifier la voiture";
 "New Car" = "Nouvelle voiture";
+"Car Wi-Fi" = "Wi-Fi de la voiture";
 "Hotspot" = "Point d’accès";
 "Sound" = "Son";
 "Display" = "Affichage";

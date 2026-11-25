@@ -33,20 +33,20 @@ SSHOPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel
 # compiler-rt helpers (__udivdi3 and friends) are left for dyld to find in
 # libSystem at launch, like the on-device build did.
 CC=("$TC/clang" -target armv7-apple-ios8.0 -isysroot "$SDK"
-    -miphoneos-version-min=8.0 -Os -g
+    -miphoneos-version-min=8.0 -Os -g -Wl,-dead_strip
     -Wl,-undefined,dynamic_lookup -Wno-unused-command-line-argument)
 
 mkdir -p "$OUT"
 cd "$SRC"
 
-echo "[1/4] Showcase"
-"${CC[@]}" -fobjc-arc -o "$OUT/Showcase" Showcase.m hotspot_ios8.c \
+echo "[1/3] Showcase"
+"${CC[@]}" -fobjc-arc -o "$OUT/Showcase" Showcase.m \
     -DAPP_VERSION="\"$DISPLAY_VERSION\"" -DPACKAGE_VERSION="\"$PACKAGE_VERSION\"" \
     -framework UIKit -framework AVFoundation -framework AudioToolbox \
     -framework CoreMedia -framework Foundation -framework Security \
     -framework CoreGraphics -framework QuartzCore
 
-echo "[2/4] carplay_bt"
+echo "[2/3] carplay_bt"
 BTSTACK="$OUT/libBTstack.dylib"
 if [ ! -f "$BTSTACK" ]; then
     sshpass -p "$IPAD_PASS" scp "${SSHOPTS[@]}" -O -P "$IPAD_PORT" \
@@ -72,7 +72,7 @@ BTSTACK_TBD="$OUT/libBTstack.tbd"
 "${CC[@]}" -fobjc-arc -o "$OUT/carplay_bt" carplay_bt.m "$BTSTACK_TBD" \
     -framework Foundation -framework Security
 
-echo "[3/4] carplay_services"
+echo "[3/3] carplay_services"
 "${CC[@]}" -fobjc-arc -o "$OUT/carplay_services" \
     carplay_services.m carplay_pair.c mfi_local.c \
     vendor/monocypher/monocypher.c vendor/monocypher/monocypher-ed25519.c \
@@ -81,13 +81,9 @@ echo "[3/4] carplay_services"
     -DMBEDTLS_CONFIG_FILE='"iplay_config.h"' \
     -framework Foundation -framework Security
 
-echo "[4/4] dhcpd_mini"
-"${CC[@]}" -o "$OUT/dhcpd_mini" dhcpd_mini.c
-
 ldid -Sent_app.xml "$OUT/Showcase"
 ldid -Sent_bt.xml  "$OUT/carplay_bt"
 ldid -Sent_svc.xml "$OUT/carplay_services"
-ldid -Sent_app.xml "$OUT/dhcpd_mini"
 echo "Built $DISPLAY_VERSION into $OUT"
 
 [ "${1:-}" = install ] || exit 0
@@ -97,7 +93,7 @@ ssh_cmd() { sshpass -p "$IPAD_PASS" ssh "${SSHOPTS[@]}" -p "$IPAD_PORT" "$IPAD_U
 echo "Installing to $APP"
 ssh_cmd "rm -rf /tmp/showcase-new && mkdir -p /tmp/showcase-new"
 sshpass -p "$IPAD_PASS" scp "${SSHOPTS[@]}" -O -P "$IPAD_PORT" \
-    "$OUT/Showcase" "$OUT/carplay_bt" "$OUT/carplay_services" "$OUT/dhcpd_mini" \
+    "$OUT/Showcase" "$OUT/carplay_bt" "$OUT/carplay_services" \
     "$IPAD_USER@$IPAD_HOST:/tmp/showcase-new/"
 ssh_cmd "rm -rf /tmp/CarIcons"
 sshpass -p "$IPAD_PASS" scp "${SSHOPTS[@]}" -O -r -P "$IPAD_PORT" \
@@ -106,7 +102,7 @@ ssh_cmd "
 set -e
 killall Showcase carplay_services carplay_bt 2>/dev/null || true
 mkdir -p /var/root/showcase-backup
-for b in Showcase carplay_bt carplay_services dhcpd_mini; do
+for b in Showcase carplay_bt carplay_services; do
     [ -f $APP/\$b ] && cp -p $APP/\$b /var/root/showcase-backup/\$b
     # Swap in a new file instead of writing over the old one. The kernel
     # caches the code signature per file, so rewriting a binary that already
@@ -117,7 +113,9 @@ for b in Showcase carplay_bt carplay_services dhcpd_mini; do
     mv -f $APP/.\$b.new $APP/\$b
 done
 rm -rf /tmp/showcase-new
+# Left by builds that ran their own hotspot.
+rm -f $APP/dhcpd_mini
 rm -rf $APP/CarIcons && mv /tmp/CarIcons $APP/CarIcons
-ls -la $APP | grep -E 'Showcase|carplay|dhcpd'
+ls -la $APP | grep -E 'Showcase|carplay'
 "
 echo "Installed. Old binaries are in /var/root/showcase-backup/"

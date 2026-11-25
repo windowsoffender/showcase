@@ -1,4 +1,4 @@
-// Showcase anonymous usage. Showcase posts at most once a day:
+// Showcase anonymous usage. Showcase posts when the values change or 30 days have passed:
 // {"id": random UUID, and only the fields the user left on}.
 // IP addresses are never stored; country comes from Cloudflare when asked for.
 const FIELDS = ['version', 'package', 'model', 'ios', 'jailbreak', 'language'];

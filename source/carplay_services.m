@@ -118,6 +118,9 @@ static void app_send_status(uint8_t code);
 #define AUDIO_CONTROL_RESUME 1
 #define AUDIO_CONTROL_FLUSH  2
 #define AUDIO_CONTROL_STOP   3
+/* How far ahead SETRATE schedules playback. Covers queue start-up and the
+ * first packets arriving; play/skip respond this much later. */
+#define AUDIO_START_LEAD_MS  200
 
 /* ── Configuration ── */
 #define AIRPLAY_PORT 7000
@@ -761,7 +764,8 @@ static bool parse_http(const uint8_t *buf, size_t len, HTTPReq *r) {
     /* Request line: METHOD SP PATH SP PROTOCOL CRLF */
     const char *s = (const char *)buf;
     const char *end = s + len;
-    const char *lineEnd = strstr(s, "\r\n");
+    /* memmem, not strstr: buf isn't zero-terminated and may hold half the next request */
+    const char *lineEnd = memmem(s, len, "\r\n", 2);
     if (!lineEnd) return false;
 
     /* Method */
@@ -785,7 +789,7 @@ static bool parse_http(const uint8_t *buf, size_t len, HTTPReq *r) {
 
     /* Headers */
     r->headerStart = (const uint8_t *)(lineEnd + 2);
-    const char *bodyMark = strstr(lineEnd + 2, "\r\n\r\n");
+    const char *bodyMark = memmem(lineEnd + 2, end - (lineEnd + 2), "\r\n\r\n", 4);
     if (bodyMark) {
         r->headerLen = bodyMark - (const char *)r->headerStart;
         r->body = (const uint8_t *)(bodyMark + 4);
@@ -798,7 +802,7 @@ static bool parse_http(const uint8_t *buf, size_t len, HTTPReq *r) {
     const char *hp = (const char *)r->headerStart;
     const char *hend = hp + r->headerLen;
     while (hp < hend) {
-        const char *le = strstr(hp, "\r\n");
+        const char *le = memmem(hp, end - hp, "\r\n", 2);
         if (!le) break;
         const char *colon = memchr(hp, ':', le - hp);
         if (colon) {
@@ -2761,15 +2765,23 @@ typedef struct {
     uint64_t outOfOrderBytes;
 } ScreenTCPSnapshot;
 
+#ifdef TCP_CONNECTION_INFO
+/* The iOS 8 kernel has no TCP_CONNECTION_INFO and answers ENOPROTOOPT. */
+static volatile bool g_tcp_info_unsupported = false;
+#endif
+
 static ScreenTCPSnapshot screen_tcp_snapshot(int fd) {
     ScreenTCPSnapshot snapshot;
     memset(&snapshot, 0, sizeof(snapshot));
 #ifdef TCP_CONNECTION_INFO
+    if (g_tcp_info_unsupported) return snapshot;
     struct tcp_connection_info tcpInfo;
     memset(&tcpInfo, 0, sizeof(tcpInfo));
     socklen_t tcpInfoLength = sizeof(tcpInfo);
     if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcpInfo,
-                   &tcpInfoLength) == 0) {
+                   &tcpInfoLength) != 0) {
+        if (errno == ENOPROTOOPT) g_tcp_info_unsupported = true;
+    } else {
         snapshot.valid = true;
         snapshot.receiveWindow = tcpInfo.tcpi_rcv_wnd;
         snapshot.smoothedRTT = tcpInfo.tcpi_srtt;
@@ -2962,6 +2974,11 @@ static bool app_ensure_connected(void) {
     }
     int yes = 1;
     setsockopt(g_app_sock, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+    /* The default 8 KB makes a 40 KB IDR wait on the app five times over, and
+     * the screen thread stops reading TCP meanwhile. */
+    int sendBuffer = 512 * 1024;
+    setsockopt(g_app_sock, SOL_SOCKET, SO_SNDBUF,
+               &sendBuffer, sizeof(sendBuffer));
     printf("[SCREEN] Connected to iPadPlay app via %s\n", IPADPLAY_SOCK);
     fflush(stdout);
 
@@ -3077,6 +3094,10 @@ typedef struct {
     uint32_t flushUntilTimestamp;
     uint64_t flushDropCount;
     bool usesTCP;
+    /* MainBuffered pacing, under g_audio_control_lock. */
+    uint64_t forwardedFrames;   /* sent to the app since the last flush */
+    uint64_t playedNanos;       /* playing time before the current run */
+    uint64_t playingSinceNanos; /* 0 while paused */
 } carplay_audio_stream_t;
 
 typedef struct {
@@ -3145,28 +3166,91 @@ static void app_send_audio_config(carplay_audio_stream_t *stream) {
     app_send_msg(MSG_AUDIO_CONFIG, payload, sizeof(payload));
 }
 
+/* Header: type(4) seq(2) pad(2) rtpTimestamp(4) arrivalHostTicks(8). The
+ * arrival time lets the app schedule from when the packet reached us, not
+ * when it got through the IPC socket. */
 static void app_send_audio_packet(carplay_audio_stream_t *stream,
                                   uint16_t sequence, uint32_t timestamp,
+                                  uint64_t arrivalTicks,
                                   const uint8_t *bytes, uint32_t length) {
-    uint32_t msgLength = 12 + length;
+    uint32_t msgLength = 20 + length;
     uint8_t *message = malloc(msgLength);
     if (!message) return;
-    memset(message, 0, 12);
+    memset(message, 0, 20);
     memcpy(message, &stream->type, 4);
     memcpy(message + 4, &sequence, 2);
     memcpy(message + 8, &timestamp, 4);
-    memcpy(message + 12, bytes, length);
+    memcpy(message + 12, &arrivalTicks, 8);
+    memcpy(message + 20, bytes, length);
     app_send_msg(MSG_AUDIO_PACKET, message, msgLength);
     free(message);
 }
 
-static void app_send_audio_control(uint32_t streamType, uint8_t action) {
-    uint8_t payload[5] = {0};
+/* startTicks: mach host time the first sample must be heard, 0 = ASAP. */
+static void app_send_audio_control_at(uint32_t streamType, uint8_t action,
+                                      uint64_t startTicks) {
+    uint8_t payload[13] = {0};
     memcpy(payload, &streamType, 4);
     payload[4] = action;
+    memcpy(payload + 5, &startTicks, 8);
     bool sent = app_send_msg(MSG_AUDIO_CONTROL, payload, sizeof(payload));
     printf("[AUDIO] control stream=%u action=%u app=%s\n",
            streamType, action, sent ? "sent" : "failed");
+}
+
+static void app_send_audio_control(uint32_t streamType, uint8_t action) {
+    app_send_audio_control_at(streamType, action, 0);
+}
+
+/*
+ * MainBuffered sends up to audioBufferSize (minutes of audio) in a few
+ * seconds. Forwarding all of it buried the app: control messages and
+ * MainHigh/video packets queued behind thousands of buffered packets reached
+ * it 0.6-1.6 s late. Keep only this much ahead of playback; the rest waits in
+ * TCP, which is the sender's flow control.
+ */
+#define BUFFERED_AHEAD_SECONDS 3.0
+
+static void audio_pacer_set_playing(carplay_audio_stream_t *stream,
+                                    bool playing) {
+    pthread_mutex_lock(&g_audio_control_lock);
+    uint64_t now = monotonic_nanos_now();
+    if (playing && !stream->playingSinceNanos) {
+        stream->playingSinceNanos = now;
+    } else if (!playing && stream->playingSinceNanos) {
+        stream->playedNanos += now - stream->playingSinceNanos;
+        stream->playingSinceNanos = 0;
+    }
+    pthread_mutex_unlock(&g_audio_control_lock);
+}
+
+static void audio_pacer_reset(carplay_audio_stream_t *stream) {
+    pthread_mutex_lock(&g_audio_control_lock);
+    stream->forwardedFrames = 0;
+    stream->playedNanos = 0;
+    if (stream->playingSinceNanos)
+        stream->playingSinceNanos = monotonic_nanos_now();
+    pthread_mutex_unlock(&g_audio_control_lock);
+}
+
+/* Blocks the TCP reader while the app already holds enough audio. Never
+ * blocks during a flush, so stale packets are read and dropped right away. */
+static void audio_pacer_wait(carplay_audio_stream_t *stream,
+                             uint64_t generation) {
+    double rate = audio_sample_rate(stream->formatMask);
+    if (rate <= 0) return;
+    while (stream->running && stream->generation == generation) {
+        pthread_mutex_lock(&g_audio_control_lock);
+        uint64_t played = stream->playedNanos;
+        if (stream->playingSinceNanos)
+            played += monotonic_nanos_now() - stream->playingSinceNanos;
+        double ahead = (double)stream->forwardedFrames / rate -
+                       (double)played / 1e9;
+        bool flushing = stream->flushPending;
+        pthread_mutex_unlock(&g_audio_control_lock);
+        if (flushing || ahead < BUFFERED_AHEAD_SECONDS) return;
+        usleep(20000);
+    }
 }
 
 static void audio_process_rtp_packet(carplay_audio_stream_t *stream,
@@ -3180,6 +3264,7 @@ static void audio_process_rtp_packet(carplay_audio_stream_t *stream,
     memcpy(&timestampNetwork, packet + 4, 4);
     uint16_t sequence = ntohs(sequenceNetwork);
     uint32_t timestamp = ntohl(timestampNetwork);
+    uint64_t arrivalTicks = mach_absolute_time();
     uint64_t arrivalNanos = monotonic_nanos_now();
     uint64_t arrivalGapNanos = stream->lastArrivalNanos
         ? arrivalNanos - stream->lastArrivalNanos : 0;
@@ -3279,8 +3364,13 @@ static void audio_process_rtp_packet(carplay_audio_stream_t *stream,
     stream->lastRtpTimestamp = timestamp;
     stream->lastHostNTP =
         ((uint64_t)hostSeconds << 32) | hostFraction;
-    app_send_audio_packet(stream, sequence, timestamp, encrypted,
-                          (uint32_t)ciphertextLength);
+    app_send_audio_packet(stream, sequence, timestamp, arrivalTicks,
+                          encrypted, (uint32_t)ciphertextLength);
+    if (stream->usesTCP) {
+        pthread_mutex_lock(&g_audio_control_lock);
+        stream->forwardedFrames += stream->framesPerPacket;
+        pthread_mutex_unlock(&g_audio_control_lock);
+    }
     if (stream->packetCount <= 3 ||
         (stream->packetCount % 500) == 0) {
         printf("[AUDIO] stream=%u packet #%llu seq=%u ts=%u bytes=%zu\n",
@@ -3316,6 +3406,7 @@ static void audio_receiver_func(void *arg) {
                    stream->type, client);
             while (stream->running &&
                    stream->generation == generation) {
+                audio_pacer_wait(stream, generation);
                 uint8_t lengthBytes[2];
                 if (!tcp_read_exact(client, lengthBytes,
                                     sizeof(lengthBytes))) break;
@@ -3418,6 +3509,11 @@ static void stop_audio_receiver(carplay_audio_stream_t *stream,
 
     stream->formatMask = 0;
     stream->keyValid = false;
+    pthread_mutex_lock(&g_audio_control_lock);
+    stream->forwardedFrames = 0;
+    stream->playedNanos = 0;
+    stream->playingSinceNanos = 0;
+    pthread_mutex_unlock(&g_audio_control_lock);
     stream->haveSequence = false;
     pthread_mutex_lock(&g_audio_feedback_lock);
     stream->renderedSampleTime = 0;
@@ -3911,7 +4007,7 @@ static void start_touch_reader(int fd) {
     if (g_touch_reader_running) return;
     g_touch_reader_running = true;
     intptr_t fdArg = fd;
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         touch_reader_func((void *)fdArg);
     });
 }
@@ -4008,10 +4104,16 @@ static void *screen_thread_func(void *arg) {
         uint8_t opcode = header[4];
 
         /* Ensure body buffer is big enough */
+        if (bodySize > 8u << 20) { /* also keeps bodySize + 4096 from wrapping on armv7 */
+            printf("[SCREEN] Frame too big (%u bytes), dropping connection\n", bodySize);
+            break;
+        }
         if (bodySize > 0) {
             if (bodySize > bodyAlloc) {
+                uint8_t *grown = realloc(body, bodySize + 4096);
+                if (!grown) { printf("[SCREEN] Out of memory for %u byte frame\n", bodySize); break; }
+                body = grown;
                 bodyAlloc = bodySize + 4096;
-                body = realloc(body, bodyAlloc);
             }
             if (!screen_read_exact(clientFd, body, bodySize, "body")) {
                 printf("[SCREEN] Connection closed (body read, expected %u)\n", bodySize);
@@ -4158,14 +4260,18 @@ static void *screen_thread_func(void *arg) {
                     uint32_t currentRTT = 0;
                     uint32_t tcpFlags = 0;
 #ifdef TCP_CONNECTION_INFO
-                    if (arrivalGapMicros > 50000 ||
-                        videoFrameCount % 300 == 0) {
+                    if (!g_tcp_info_unsupported &&
+                        (arrivalGapMicros > 50000 ||
+                         videoFrameCount % 300 == 0)) {
                         struct tcp_connection_info tcpInfo;
                         memset(&tcpInfo, 0, sizeof(tcpInfo));
                         socklen_t tcpInfoLength = sizeof(tcpInfo);
                         if (getsockopt(clientFd, IPPROTO_TCP,
                                        TCP_CONNECTION_INFO, &tcpInfo,
-                                       &tcpInfoLength) == 0) {
+                                       &tcpInfoLength) != 0) {
+                            if (errno == ENOPROTOOPT)
+                                g_tcp_info_unsupported = true;
+                        } else {
                             receiveWindow = tcpInfo.tcpi_rcv_wnd;
                             smoothedRTT = tcpInfo.tcpi_srtt;
                             currentRTT = tcpInfo.tcpi_rttcur;
@@ -4284,7 +4390,7 @@ static void start_screen_thread(void) {
         }
         return;
     }
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         screen_thread_func(NULL);
     });
 }
@@ -4904,9 +5010,22 @@ static void handle_setrate(int sock, const HTTPReq *r) {
          * current synchronized network time, then applies that same anchor
          * locally. The network-time seconds in this plist omit the NTP epoch
          * bias used on the UDP timing wire.
+         *
+         * The sender syncs video to the time we return, so it has to be when
+         * rtpTime is actually heard. A cold AudioQueue cannot start "now";
+         * answering now left audio 100-300 ms behind video. Return a time
+         * slightly ahead and have the app start the queue exactly then.
          */
+        bool playing = rate.doubleValue != 0.0;
+        uint64_t anchorTicks = mach_absolute_time();
+        if (playing) {
+            static mach_timebase_info_data_t timebase;
+            if (!timebase.denom) mach_timebase_info(&timebase);
+            anchorTicks += AUDIO_START_LEAD_MS * 1000000ULL *
+                           timebase.denom / timebase.numer;
+        }
         uint64_t synchronizedNTP =
-            synchronized_ntp_for_host_ticks(mach_absolute_time(), NULL);
+            synchronized_ntp_for_host_ticks(anchorTicks, NULL);
         uint32_t ntpSeconds = (uint32_t)(synchronizedNTP >> 32);
         uint32_t ntpFraction = (uint32_t)synchronizedNTP;
         uint32_t networkSeconds = ntpSeconds - NTP_EPOCH_OFFSET;
@@ -4930,9 +5049,11 @@ static void handle_setrate(int sock, const HTTPReq *r) {
         send_response(sock, "RTSP/1.0", 200, "OK",
                       "application/x-apple-binary-plist",
                       body.bytes, body.length, r->cseq);
-        app_send_audio_control(103, rate.doubleValue == 0.0
-                                    ? AUDIO_CONTROL_PAUSE
-                                    : AUDIO_CONTROL_RESUME);
+        carplay_audio_stream_t *buffered = audio_stream_for_type(103);
+        if (buffered) audio_pacer_set_playing(buffered, playing);
+        app_send_audio_control_at(103, playing ? AUDIO_CONTROL_RESUME
+                                               : AUDIO_CONTROL_PAUSE,
+                                  playing ? anchorTicks : 0);
     }
 }
 
@@ -4958,6 +5079,8 @@ static void handle_setrate_anchor_time(int sock, const HTTPReq *r) {
         }
 
         bool paused = rate.doubleValue == 0.0;
+        carplay_audio_stream_t *buffered = audio_stream_for_type(103);
+        if (buffered) audio_pacer_set_playing(buffered, !paused);
         printf("[AUDIO] SETRATEANCHORTIME rate=%s -> %s\n",
                rate.stringValue.UTF8String,
                paused ? "pause" : "resume");
@@ -5003,6 +5126,7 @@ static void handle_flush_buffered(int sock, const HTTPReq *r) {
             audio->flushUntilTimestamp = timestamp;
             audio->flushDropCount = 0;
             pthread_mutex_unlock(&g_audio_control_lock);
+            audio_pacer_reset(audio);
 
             /* Old render coordinates no longer describe the media epoch. */
             pthread_mutex_lock(&g_audio_feedback_lock);
@@ -5272,8 +5396,10 @@ static void handle_client(int c) {
     setsockopt(c, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
 
     while (1) {
-        /* ── Encrypted mode: read framed ChaCha20-Poly1305 messages ── */
+        /* Both modes append to buf, so a request split over several reads
+         * (Apple splits encrypted records at 1 KiB) is joined before parsing. */
         if (g_enc.active) {
+            /* ── Encrypted mode: read framed ChaCha20-Poly1305 messages ── */
             uint8_t ptBuf[16384];
             int ptLen = enc_recv_frame(c, &g_enc, ptBuf, sizeof(ptBuf));
             if (ptLen == -2) {
@@ -5292,115 +5418,61 @@ static void handle_client(int c) {
             printf("[ENC] Decrypted frame: %d bytes (nonce=%llu)\n",
                    ptLen, g_enc.readNonce - 1);
 
-            /* Dump first 128 bytes */
-            printf("[ENC] Plaintext hex (%d):", ptLen);
-            int dump = ptLen > 128 ? 128 : ptLen;
-            for (int i = 0; i < dump; i++) printf(" %02X", ptBuf[i]);
-            if (ptLen > 128) printf(" ...");
-            printf("\n");
-            printf("[ENC] ASCII: ");
-            for (int i = 0; i < dump; i++)
-                printf("%c", (ptBuf[i] >= 0x20 && ptBuf[i] < 0x7f) ? ptBuf[i] : '.');
-            printf("\n");
-            fflush(stdout);
-
-            /* Parse decrypted plaintext as HTTP/RTSP */
-            HTTPReq r;
-            if (parse_http(ptBuf, ptLen, &r)) {
-                if (r.contentLength == 0 || r.bodyLen >= r.contentLength) {
-                    /* Route using encrypted send */
-                    printf("\n[AP] ── %s %s %s (encrypted) ──\n", r.method, r.path, r.protocol);
-                    fflush(stdout);
-
-                    /* Temporarily swap send_response for encrypted sends */
-                    bool rtsp = (strncmp(r.protocol, "RTSP", 4) == 0);
-                    const char *proto = rtsp ? "RTSP/1.0" : "HTTP/1.1";
-
-                    if (strcasecmp(r.method, "GET") == 0 && strstr(r.path, "/info")) {
-                        handle_info(c, &r);
-                    } else if (strcasecmp(r.method, "POST") == 0) {
-                        if (strstr(r.path, "/pair-setup"))
-                            handle_pair_setup(c, &r);
-                        else if (strstr(r.path, "/pair-verify"))
-                            handle_pair_verify(c, &r);
-                        else if (strstr(r.path, "/fp-setup"))
-                            handle_fp_setup(c, &r);
-                        else if (strstr(r.path, "/auth-setup"))
-                            handle_auth_setup(c, &r);
-                        else if (strstr(r.path, "/feedback"))
-                            handle_feedback(c, &r);
-                        else
-                            handle_post_generic(c, &r);
-                    } else if (strcasecmp(r.method, "SETUP") == 0) {
-                        handle_rtsp_setup(c, &r);
-                    } else if (strcasecmp(r.method, "RECORD") == 0) {
-                        handle_record(c, &r);
-                    } else if (strcasecmp(r.method, "SETRATE") == 0) {
-                        handle_setrate(c, &r);
-                    } else if (strcasecmp(r.method,
-                                          "SETRATEANCHORTIME") == 0) {
-                        handle_setrate_anchor_time(c, &r);
-                    } else if (strcasecmp(r.method,
-                                          "FLUSHBUFFERED") == 0) {
-                        handle_flush_buffered(c, &r);
-                    } else if (strcasecmp(r.method, "TEARDOWN") == 0) {
-                        handle_teardown(c, &r);
-                    } else if (strcasecmp(r.method, "OPTIONS") == 0) {
-                        handle_options(c, &r);
-                    } else {
-                        handle_rtsp_generic(c, &r);
-                    }
-                    fflush(stdout);
-                } else {
-                    printf("[ENC] Incomplete body (have %zu, need %zu)\n",
-                           r.bodyLen, r.contentLength);
-                }
-            } else {
-                printf("[ENC] Could not parse decrypted data as HTTP/RTSP\n");
+            /* Dump first 128 bytes, except the /feedback the phone sends
+             * every 2 s for the whole session; its method line still logs. */
+            bool isFeedback = ptLen >= 14 &&
+                memcmp(ptBuf, "POST /feedback", 14) == 0;
+            if (!isFeedback) {
+                printf("[ENC] Plaintext hex (%d):", ptLen);
+                int dump = ptLen > 128 ? 128 : ptLen;
+                for (int i = 0; i < dump; i++) printf(" %02X", ptBuf[i]);
+                if (ptLen > 128) printf(" ...");
+                printf("\n");
+                printf("[ENC] ASCII: ");
+                for (int i = 0; i < dump; i++)
+                    printf("%c", (ptBuf[i] >= 0x20 && ptBuf[i] < 0x7f) ? ptBuf[i] : '.');
+                printf("\n");
+                fflush(stdout);
             }
-            continue;
-        }
 
-        /* ── Plaintext mode: normal HTTP/RTSP parsing ── */
-        ssize_t n = recv(c, buf + bufUsed, sizeof(buf) - bufUsed, 0);
-        if (n <= 0) {
-            if (n == 0)
-                printf("[AP] Client closed connection\n");
-            else if (errno == EAGAIN || errno == EWOULDBLOCK)
-                printf("[AP] Client timeout (600s idle)\n");
-            else
-                printf("[AP] recv error: %s\n", strerror(errno));
-            break;
-        }
-        bufUsed += n;
-
-        /* Try to parse a complete request */
-        HTTPReq r;
-        if (!parse_http(buf, bufUsed, &r)) {
-            /* Not enough data yet, keep reading */
-            if (bufUsed >= sizeof(buf) - 1) {
+            if ((size_t)ptLen > sizeof(buf) - bufUsed) {
                 printf("[AP] Buffer overflow, dropping\n");
                 bufUsed = 0;
+                continue;
             }
-            continue;
+            memcpy(buf + bufUsed, ptBuf, ptLen);
+            bufUsed += ptLen;
+        } else {
+            /* ── Plaintext mode: normal HTTP/RTSP parsing ── */
+            ssize_t n = recv(c, buf + bufUsed, sizeof(buf) - bufUsed, 0);
+            if (n <= 0) {
+                if (n == 0)
+                    printf("[AP] Client closed connection\n");
+                else if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    printf("[AP] Client timeout (600s idle)\n");
+                else
+                    printf("[AP] recv error: %s\n", strerror(errno));
+                break;
+            }
+            bufUsed += n;
         }
 
-        /* Check if we have the full body */
-        if (r.contentLength > 0 && r.bodyLen < r.contentLength) {
-            /* Need more body data */
-            continue;
-        }
+        /* Route every complete request in buf */
+        HTTPReq r;
+        while (bufUsed > 0 && parse_http(buf, bufUsed, &r) && r.body &&
+               r.bodyLen >= r.contentLength) {
+            r.bodyLen = r.contentLength; /* don't hand the next request's bytes to the handler */
+            bool wasEncrypted = g_enc.active;
+            route_request(c, &r);
 
-        /* Route the request */
-        route_request(c, &r);
-
-        /* Calculate total request size and shift buffer */
-        size_t headerSize = (r.body ? (r.body - buf) : bufUsed);
-        size_t totalSize = headerSize + r.contentLength;
-        if (totalSize < bufUsed) {
+            size_t totalSize = (r.body - buf) + r.contentLength;
             memmove(buf, buf + totalSize, bufUsed - totalSize);
             bufUsed -= totalSize;
-        } else {
+            /* pair-verify just turned encryption on: plaintext leftovers aren't part of it */
+            if (g_enc.active != wasEncrypted) { bufUsed = 0; break; }
+        }
+        if (bufUsed >= sizeof(buf) - 1) {
+            printf("[AP] Buffer overflow, dropping\n");
             bufUsed = 0;
         }
     }
@@ -5440,52 +5512,101 @@ static void start_peer_keepalive(const struct sockaddr *peer) {
     static int32_t started = 0;
     if (!g_keep_peer_awake || !peer) return;
 
-    struct in_addr target = {0};
+    /* On a Wi-Fi router the iPhone usually talks to us over IPv6, and the
+     * pings also keep the iPad's own radio out of power save, which otherwise
+     * delivers the stream in clumps every few hundred ms. */
+    struct sockaddr_storage to = {0};
+    socklen_t toLength;
+    bool v6 = false;
     if (peer->sa_family == AF_INET) {
-        target = ((const struct sockaddr_in *)peer)->sin_addr;
+        memcpy(&to, peer, sizeof(struct sockaddr_in));
+        toLength = sizeof(struct sockaddr_in);
     } else if (peer->sa_family == AF_INET6) {
-        const struct in6_addr *v6 = &((const struct sockaddr_in6 *)peer)->sin6_addr;
-        if (!IN6_IS_ADDR_V4MAPPED(v6)) return;
-        memcpy(&target, &v6->s6_addr[12], 4);
+        const struct sockaddr_in6 *peer6 = (const struct sockaddr_in6 *)peer;
+        if (IN6_IS_ADDR_V4MAPPED(&peer6->sin6_addr)) {
+            struct sockaddr_in *to4 = (struct sockaddr_in *)&to;
+            to4->sin_len = sizeof(*to4);
+            to4->sin_family = AF_INET;
+            memcpy(&to4->sin_addr, &peer6->sin6_addr.s6_addr[12], 4);
+            toLength = sizeof(*to4);
+        } else {
+            memcpy(&to, peer6, sizeof(*peer6));
+            toLength = sizeof(*peer6);
+            v6 = true;
+        }
     } else {
         return;
     }
+    ((struct sockaddr_in *)&to)->sin_port = 0;   /* same offset in sockaddr_in6 */
     if (!__sync_bool_compare_and_swap(&started, 0, 1)) return;
 
-    int fd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    /* The kernel fills in the ICMPv6 checksum and strips the IPv6 header. */
+    int fd = v6 ? socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6)
+                : socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
     if (fd < 0) {
         printf("[PEER-AWAKE] raw socket failed: %s\n", strerror(errno));
         return;
     }
-    char text[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &target, text, sizeof(text));
+    char text[INET6_ADDRSTRLEN];
+    inet_ntop(to.ss_family, v6 ? (void *)&((struct sockaddr_in6 *)&to)->sin6_addr
+                               : (void *)&((struct sockaddr_in *)&to)->sin_addr,
+              text, sizeof(text));
     printf("[PEER-AWAKE] pinging %s every %d ms so it stays out of power save\n",
            text, PEER_KEEPALIVE_INTERVAL_MS);
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        struct sockaddr_in to = { .sin_len = sizeof(to), .sin_family = AF_INET,
-                                  .sin_addr = target };
         uint16_t identifier = (uint16_t)getpid();
         uint64_t sent = 0, replies = 0, repliesAtReport = 0;
         uint64_t lastReport = monotonic_nanos_now();
+        /* Exact onset of a stall: the 30 s report is too coarse to line up
+         * with the video log (see docs/ios8-hotspot.md section 13). */
+        uint64_t lastReplyAt = lastReport, failStreak = 0;
+        int silent = 0;
         for (uint16_t sequence = 0;; sequence++) {
-            uint8_t echo[8] = { 8, 0, 0, 0 };   /* type 8 = echo request */
+            /* Echo request: type 8 (ICMP) or 128 (ICMPv6). */
+            uint8_t echo[8] = { v6 ? 128 : 8, 0, 0, 0 };
             echo[4] = (uint8_t)(identifier >> 8); echo[5] = (uint8_t)identifier;
             echo[6] = (uint8_t)(sequence >> 8);   echo[7] = (uint8_t)sequence;
-            uint16_t sum = icmp_checksum(echo, sizeof(echo));
-            memcpy(echo + 2, &sum, 2);
+            if (!v6) {
+                uint16_t sum = icmp_checksum(echo, sizeof(echo));
+                memcpy(echo + 2, &sum, 2);
+            }
             if (sendto(fd, echo, sizeof(echo), 0,
-                       (struct sockaddr *)&to, sizeof(to)) > 0) sent++;
+                       (struct sockaddr *)&to, toLength) > 0) {
+                sent++;
+                if (failStreak)
+                    printf("[PEER-AWAKE] sends work again after %llu failures\n",
+                           (unsigned long long)failStreak);
+                failStreak = 0;
+            } else if (failStreak++ == 0) {
+                printf("[PEER-AWAKE] send failed: %s\n", strerror(errno));
+            }
 
             uint8_t reply[256];
             ssize_t got;
+            uint64_t now = monotonic_nanos_now();
             while ((got = recv(fd, reply, sizeof(reply), MSG_DONTWAIT)) > 0) {
-                size_t headerLength = (size_t)(reply[0] & 0x0f) * 4;
-                if ((size_t)got > headerLength && reply[headerLength] == 0)
-                    replies++;              /* type 0 = echo reply */
+                /* ICMPv6 sockets also see neighbor discovery; keep our replies. */
+                size_t headerLength = v6 ? 0 : (size_t)(reply[0] & 0x0f) * 4;
+                bool isReply = v6
+                    ? got >= 6 && reply[0] == 129 &&
+                      reply[4] == (uint8_t)(identifier >> 8) && reply[5] == (uint8_t)identifier
+                    : (size_t)got > headerLength && reply[headerLength] == 0;
+                if (isReply) {
+                    replies++;              /* type 0 / 129 = echo reply */
+                    if (silent)
+                        printf("[PEER-AWAKE] replies back after %.1f s\n",
+                               (double)(now - lastReplyAt) / NSEC_PER_SEC);
+                    silent = 0;
+                    lastReplyAt = now;
+                }
+            }
+            if (!silent && now - lastReplyAt >= NSEC_PER_SEC) {
+                silent = 1;
+                printf("[PEER-AWAKE] no reply for 1 s (sent=%llu replies=%llu)\n",
+                       (unsigned long long)sent, (unsigned long long)replies);
             }
 
-            uint64_t now = monotonic_nanos_now();
             if (now - lastReport >= 30ULL * NSEC_PER_SEC) {
                 printf("[PEER-AWAKE] sent=%llu replies=%llu (+%llu in 30 s)\n",
                        (unsigned long long)sent, (unsigned long long)replies,
@@ -5530,6 +5651,14 @@ static bool start_airplay_server(uint16_t port) {
             char host[NI_MAXHOST], serv[NI_MAXSERV];
             sockaddr_to_numeric((struct sockaddr *)&ca, cl,
                                 host, sizeof(host), serv, sizeof(serv));
+            /* g_enc is shared: a second connection would fail to decrypt
+             * and its cleanup would exit() the live session. */
+            if (g_enc.active) {
+                printf("[AP] Rejecting %s:%s, session already running\n", host, serv);
+                fflush(stdout);
+                close(c);
+                continue;
+            }
             printf("\n[AP] *** NEW CONNECTION from %s:%s family=%s ***\n",
                    host, serv, addr_family_name(ca.ss_family));
             fflush(stdout);

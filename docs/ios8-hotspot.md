@@ -1,5 +1,10 @@
 # iOS 8.4.1 userspace SoftAP for Showcase
 
+> Not used anymore. On iOS 8 the iPad now joins the car's Wi-Fi router instead
+> of running its own AP, and `hotspot_ios8.c`, `hotspot_ios8.h` and
+> `dhcpd_mini.c` are gone from `source/`. They're still in git history
+> (last in 33c26fa). Kept for the history and the driver findings.
+
 How the iPad mini 1 (`iPad2,5`, armv7, iOS 8.4.1, Wi-Fi-only) is made to run a
 CarPlay access point without the stock Personal Hotspot stack.
 
@@ -206,6 +211,13 @@ After `en0` leaves the joined network the driver resets its country
 (`XZ` → `AE`/`DE`). An AP created inside that window is up and `RUNNING` but
 never beacons. Fixed by `sleep(7)` before creating the AP. The symptom is an
 interface that looks healthy in `ifconfig` while no client can see the SSID.
+
+Some boots the driver never learns a country at all and stays on `XZ`
+(`HostCountry:0`, no `Country code changed` line), so the phone never sees the
+SSID. Fixed 2026-11-02 by pinning it: `ios8_ap_start` sets
+`APPLE80211_IOC_COUNTRY_CODE` (51) on `en0` to `AE` before building the AP. The
+driver then logs `HostCountry:1, fCurrentHostCountryCode:AE` and the phone
+joined 6 s later. `tools/ap-probe/cc_probe.c` sets it by hand.
 
 ### 5.4 Rebuilding a live BSS → `wpa_auth (0x80)` / handshake timeout
 
@@ -570,3 +582,35 @@ first time you switch over from an older build you need one reboot.
 the beacon still has no HT IE and the rates stay 6-54 Mbps.
 `APPLE80211_IOC_PHY_MODE` (14) returns `EOPNOTSUPP` on both `en0` and `ap1`.
 The softAP stays on 11a, which is plenty for CarPlay (2-4 Mbps).
+
+## 13. Drops on the road: ap1's send queue wedges for the rest of the boot
+
+Symptom (test drives, 2026-11-01/02): every session dies after 1.5 to 5 min
+with `[SESSION] iPhone ended the session`. After that the phone associates over
+and over but every 4-way handshake times out (`DEAUTH_IND reason 15`) until a
+reboot.
+
+What the logs show (07:49 to 07:54 session, `carplay_services.log.prev`):
+
+* video and audio start stalling (3 s gaps, sender reports `lossAvg 0.77`,
+  `rttAvg 280`), then about 25 s later every send on ap1 fails with
+  `No buffer space available` (ENOBUFS): mDNS, timing, and the PEER-AWAKE
+  pings (`sent` stops counting). The control connection times out 50 s later.
+* the kernel log has no wlan lines at all during the stall. The phone never
+  deauths. The AP just stops transmitting.
+* on every rebuild after that, hostapd sends EAPOL message 1 (one `bpfOutput`
+  instead of the two a working handshake shows) and it never reaches the air.
+
+Proof, with `tools/ap-probe/ap_probe.c` (brings up a throwaway AP, sends 400
+broadcasts out of ap1, pauses 3 s, sends 20 more):
+
+```
+after the road drop:  burst ok=375 enobufs=25   after 3 s pause ok=0/20
+clean boot (x2):      burst ok=400 enobufs=0    after 3 s pause ok=20/20
+```
+
+So the broken state is ap1's output queue: the driver stops pulling from it and
+never starts again. `HOST_AP_MODE` off/on and `ifconfig down/up` do not reset
+it, and ap1 can't be deleted (`VIRTUAL_IF_DELETE` is `ENOTSUP`), so it lasts
+until reboot. This is very likely the same state section 11 hit with the power
+save stall. What sets it off on the road is not proven yet.

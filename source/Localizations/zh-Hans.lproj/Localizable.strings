@@ -29,9 +29,12 @@
 "Shows up as %@ in CarPlay on your iPhone." = "在 iPhone 的 CarPlay 中显示为“%@”。";
 "On your iPhone go to Settings › General › CarPlay and pick %@." = "在 iPhone 上前往“设置 › 通用 › CarPlay 车载”，然后选择“%@”。";
 "Start CarPlay" = "启动 CarPlay";
+"Joining %@" = "正在加入 %@";
+"Join %@ in Wi-Fi Settings" = "在 Wi-Fi 设置中加入 %@";
+"Make sure the car's Wi-Fi router is on." = "请确保车载 Wi-Fi 路由器已打开。";
+"Open Settings" = "打开设置";
 "Starting Personal Hotspot" = "正在打开个人热点";
 "Turn On Personal Hotspot" = "请打开个人热点";
-"Open Settings" = "打开设置";
 "Cancel" = "取消";
 "Getting Ready" = "正在准备";
 "Connecting to %@" = "正在连接 %@";
@@ -45,8 +48,6 @@
 "Disconnect" = "断开连接";
 "Stopping" = "正在停止";
 "Wireless CarPlay" = "无线 CarPlay";
-"Tap Again to Restart iPad" = "再次轻点以重新启动 iPad";
-"Fix Hotspot" = "修复热点";
 "Choose iPhone" = "选择 iPhone";
 "Bluetooth Hardware Not Supported" = "不支持此蓝牙硬件";
 "Bluetooth Setup Failed" = "蓝牙设置失败";
@@ -80,6 +81,7 @@
 "iPhones" = "iPhone";
 "Edit Car" = "编辑车辆";
 "New Car" = "新车辆";
+"Car Wi-Fi" = "车载 Wi-Fi";
 "Hotspot" = "热点";
 "Sound" = "声音";
 "Display" = "显示";
