@@ -1,3 +1,38 @@
+# Showcase on my old iPad mini
+
+This is my fork of [Showcase](https://github.com/amineross/showcase), which turns an old jailbroken iPad into a wireless CarPlay screen. I use it to run CarPlay in my car on an iPad mini 1 (iPad2,5) on iOS 8.4.1. The original needs iOS 12 or newer.
+
+If your iPad is on iOS 12 or newer, get the [original](https://github.com/amineross/showcase). This one won't start CarPlay there without the certificate files below.
+
+What I changed from the original:
+
+- Runs on iOS 8
+- The CarPlay certificate and key come from files on the iPad. The original asks Apple for a certificate, and iOS 8 can't do that
+- On iOS 8 the iPad and iPhone both join a Wi-Fi router in the car, no Personal Hotspot
+- A dashboard to start and stop CarPlay and pick which iPhone connects. Tap with three fingers to bring it up over CarPlay
+- It remembers every iPhone that connected and only connects to the one you picked. New iPhones can still pair
+- Each car can have its own icon in CarPlay, with 30 brand logos to pick from
+- Sound stays in sync with video
+- Siri and calls use the iPad's mic. This is new and calls aren't tested much yet
+- CarPlay keeps running when you switch to another app
+
+It's based on Beta 5-2. Nothing from Beta 5-3 is in here yet.
+
+## Setting it up on iOS 8
+
+There's no package for iOS 8, so you need to be ok with building it and copying files over SSH.
+
+1. Put your certificate and key on the iPad as `/var/mobile/Library/Showcase/mfi/certificate.p7b` and `/var/mobile/Library/Showcase/mfi/identity.pk8`. They're not in this repo
+2. Run `iproxy 2222 22`, then `./build_ios8.sh install`. It builds on Linux, and the top of the script lists what you need. It only swaps the binaries and car icons, so `Showcase.app` and BTstack have to be on the iPad already
+3. Join the car's router in the iPad's Settings > Wi-Fi, then put the same name and password in Showcase under Settings > Car Wi-Fi
+4. For Siri and calls, check that Showcase is on in the iPad's Settings > Privacy > Microphone
+
+Anonymous usage reports are still on by default and still go to the original developer, not me. You can turn them off in Settings > Anonymous Usage.
+
+Everything below is the original Showcase readme, so the install steps and packages there are for the original.
+
+---
+
 # Showcase
 
 ## Updates
@@ -91,9 +126,7 @@ The package bundles `BTdaemon`, `libBTstack.dylib`, and the BTstack launch daemo
 - Stream telemetry for arrival rate, bitrate, frame gaps, presentation delay, and UI enqueue time.
 - Receiver audio for navigation, calls, radio, Apple Music, and third-party media apps.
 - A named vehicle app with the Showcase icon and a clean CarPlay sidebar.
-- A car icon in CarPlay you can change per car in Settings > Cars, with 30 brand logos to pick from.
-- A dashboard to start and stop CarPlay and pick which iPhone connects. A three-finger tap brings it up over CarPlay.
-- Remembers every iPhone that connects, by name. Showcase only reaches out to the one you picked and turns the others away. New iPhones can still pair.
+- Three-finger controls that dim the video and block CarPlay input until you tap to return.
 - Persistent controller pairing, CarPlay screen-resource handoff, and fresh-keyframe recovery after backgrounding.
 - A Bluetooth compatibility report when BTstack cannot control the receiver hardware.
 
