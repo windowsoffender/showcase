@@ -39,6 +39,10 @@ CC=("$TC/clang" -target armv7-apple-ios8.0 -isysroot "$SDK"
 mkdir -p "$OUT"
 cd "$SRC"
 
+# Loads the CarPlay certificate and signs with its key.
+MFI=(mfi_local.c vendor/mbedtls/library/*.c -Ivendor/mbedtls/include -Ivendor/mbedtls
+     -DMBEDTLS_CONFIG_FILE='"iplay_config.h"')
+
 echo "[1/3] Showcase"
 # libopus: iOS 8 has no Opus codec, and CarPlay sends Siri and calls as Opus.
 "${CC[@]}" -fobjc-arc -o "$OUT/Showcase" Showcase.m \
@@ -74,16 +78,14 @@ BTSTACK_TBD="$OUT/libBTstack.tbd"
                           awk '{print $NF}' | paste -sd, - | sed 's/,/, /g') ]"
     echo '...'
 } > "$BTSTACK_TBD"
-"${CC[@]}" -fobjc-arc -o "$OUT/carplay_bt" carplay_bt.m "$BTSTACK_TBD" \
+"${CC[@]}" -fobjc-arc -o "$OUT/carplay_bt" carplay_bt.m "${MFI[@]}" "$BTSTACK_TBD" \
     -framework Foundation -framework Security
 
 echo "[3/3] carplay_services"
 "${CC[@]}" -fobjc-arc -o "$OUT/carplay_services" \
-    carplay_services.m carplay_pair.c mfi_local.c \
+    carplay_services.m carplay_pair.c "${MFI[@]}" \
     vendor/monocypher/monocypher.c vendor/monocypher/monocypher-ed25519.c \
-    vendor/libtommath/tommath.c vendor/mbedtls/library/*.c \
-    -Ivendor/mbedtls/include -Ivendor/mbedtls \
-    -DMBEDTLS_CONFIG_FILE='"iplay_config.h"' \
+    vendor/libtommath/tommath.c \
     -framework Foundation -framework Security
 
 ldid -Sent_app.xml "$OUT/Showcase"

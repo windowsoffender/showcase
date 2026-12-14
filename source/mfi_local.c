@@ -9,6 +9,7 @@
 
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/pk.h"
+#include "mbedtls/platform_util.h"
 
 struct mfi_local {
     uint8_t *cert;
@@ -87,6 +88,35 @@ mfi_local_t *mfi_local_load(const uint8_t *cert, size_t cert_len, const uint8_t 
     return m;
 }
 
+static uint8_t *read_document(const char *name, size_t *length) {
+    static const char *const dirs[] = {"/var/mobile/Library/Showcase/mfi", "/Applications/Showcase.app/mfi"};
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/%s", dirs[i], name);
+        FILE *file = fopen(path, "rb");
+        if (!file) continue;
+        uint8_t *data = malloc(MFI_LOCAL_MAX_CERTIFICATE + 1);  // one over, so mfi_local_load sees it's too long
+        *length = data ? fread(data, 1, MFI_LOCAL_MAX_CERTIFICATE + 1, file) : 0;
+        fclose(file);
+        if (*length > 0) return data;
+        free(data);
+    }
+    return NULL;
+}
+
+mfi_local_t *mfi_local_load_installed(char *err, size_t err_cap) {
+    size_t cert_len = 0, key_len = 0;
+    uint8_t *cert = read_document("certificate.p7b", &cert_len);
+    uint8_t *key = read_document("identity.pk8", &key_len);
+    mfi_local_t *m = cert && key ? mfi_local_load(cert, cert_len, key, key_len, err, err_cap)
+                                 : fail(NULL, err, err_cap, "missing %s%s%s", cert ? "" : "certificate.p7b",
+                                        cert || key ? "" : " and ", key ? "" : "identity.pk8");
+    if (key) mbedtls_platform_zeroize(key, key_len);
+    free(key);
+    free(cert);
+    return m;
+}
+
 void mfi_local_free(mfi_local_t *m) {
     if (!m) return;
     mbedtls_pk_free(&m->key);
@@ -101,9 +131,6 @@ const uint8_t *mfi_local_certificate(const mfi_local_t *m, size_t *len) {
 
 int mfi_local_sign(void *signer, const uint8_t *challenge, size_t len, uint8_t *sig, size_t cap) {
     mfi_local_t *m = signer;
-    /* MFi challenges are 32 bytes, but mbedTLS treats whatever it is given as
-     * the digest, so a short probe (broker liveness checks) signs just as
-     * well. Only refuse an empty message. */
     if (!m || !challenge || len == 0 || cap < MFI_LOCAL_SIGNATURE_BYTES) return -1;
     mbedtls_ecp_keypair *ec = mbedtls_pk_ec(m->key);
     mbedtls_mpi r, s;

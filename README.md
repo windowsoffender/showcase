@@ -29,7 +29,7 @@ There's no package for iOS 8, so you need to be ok with building it and copying 
 
 Anonymous usage reports are still on by default and still go to the original developer, not me. You can turn them off in Settings > Anonymous Usage.
 
-Everything below is the original Showcase readme, so the install steps and packages there are for the original.
+Everything below is the original Showcase readme, so the install steps and packages there are for the original. The build scripts it came with (`build_and_install.sh` and the ones in `packaging/`) don't work in this fork, only `build_ios8.sh` does.
 
 ---
 
@@ -116,11 +116,10 @@ The package bundles `BTdaemon`, `libBTstack.dylib`, and the BTstack launch daemo
 
 - Wireless CarPlay discovery over Bluetooth and AirPlay/mDNS.
 - BTstack takeover while the receiver runs.
-- iAP2 link setup, identification, BAA authentication, Wi-Fi handoff, and EAP session setup.
+- iAP2 link setup, identification, certificate authentication, Wi-Fi handoff, and EAP session setup.
 - AirPlay pair-setup, pair-verify, auth-setup, RTSP control, timing, event channel, and screen stream setup.
 - H.264 screen stream decryption with ChaCha20-Poly1305.
 - Single-finger touch forwarding over the encrypted event channel.
-- BAA certificate preheating while the receiver still has internet access.
 - Stream sizing derived from the receiver's native aspect ratio, memory, processor count, and decode budget.
 - Sender-timeline H.264 presentation with an adaptive jitter budget and stale-frame recovery after transport stalls.
 - Stream telemetry for arrival rate, bitrate, frame gaps, presentation delay, and UI enqueue time.
@@ -188,51 +187,21 @@ icon/         app icons
 
 ## Build From Source
 
-Showcase builds on the jailbroken receiver. The build script expects SSH access through a local forwarded port and pins the deployment target to iOS 12.0.
+`./build_ios8.sh` builds the three binaries on Linux into `build/ios8/`. `./build_ios8.sh install` also copies them to the iPad, see [Setting it up on iOS 8](#setting-it-up-on-ios-8).
 
-```sh
-iproxy 2222 <ipad-sshd-port>
-IPAD_PORT=2222 IPAD_PASS=alpine ./build_and_install.sh
-```
-
-For a jailbreak SSH daemon on port 22, run this command.
-
-```sh
-iproxy 2222 22
-```
-
-The script compiles the three binaries on-device, signs them with `ldid`, installs the rootful app under `/Applications`, and refreshes SpringBoard. Use the package scripts below for rootless builds.
-
-## Build The Deb
-
-Build and test the app on the iPad first.
-
-```sh
-cd packaging
-./scripts/fetch-installed-app.sh
-./scripts/build-rootful-deb.sh
-./scripts/build-rootless-deb.sh
-./scripts/build-taurine-deb.sh
-./scripts/generate-apt-repo.py repo
-```
-
-`build-taurine-deb.sh` builds `com.rostane.showcase-taurine` on the rootful device: Showcase compiled with `SHOWCASE_TAURINE`, the BTdaemon from `btstack-rootless/` and BTQuiet. It depends on iOS 14 and conflicts with the regular package, so other jailbreaks never get it. `VARIANT=taurine ./build_and_install.sh` installs the same app for testing.
-
-The `.deb` files land in `packaging/build/`. The APT repository lands in `packaging/repo/`.
-
-For GitHub Releases, upload both `.deb` files from `packaging/build/` after you rebuild the packages. The rootful asset ends in `iphoneos-arm.deb`; the rootless asset ends in `iphoneos-arm64.deb`.
-
-For Sileo, Cydia, and Zebra, publish the generated `packaging/repo/` contents to the web path that serves `https://aminerostane.com/repo`.
+To run the tests: `for t in tests/test_*.py; do python3 $t || break; done`. They need `cc` and Python's `cryptography`.
 
 ## Logs
 
 ```text
 /var/mobile/Library/Showcase/logs/app.log
-/var/mobile/Library/Showcase/logs/baa_broker.log
 /var/mobile/Library/Showcase/logs/btdaemon.log
 /var/mobile/Library/Showcase/logs/carplay_bt.log
 /var/mobile/Library/Showcase/logs/carplay_services.log
+/var/mobile/Library/Showcase/logs/identity.log
 ```
+
+Older runs are next to them, ending in `.prev`.
 
 Check logs before posting them in public issues. Logs can include device names, hotspot names, network details, and pairing traces.
 

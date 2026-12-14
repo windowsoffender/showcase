@@ -21,8 +21,8 @@
 "Set Up Wi-Fi" = "Configurar Wi-Fi";
 "Preparing" = "Preparando";
 "Preparing…" = "Preparando…";
-"Connect to the Internet" = "Conéctate a Internet";
-"Showcase needs the internet once to get ready." = "Showcase necesita Internet una vez para prepararse.";
+"CarPlay certificate missing" = "Falta el certificado de CarPlay";
+"Put certificate.p7b and identity.pk8 in /var/mobile/Library/Showcase/mfi, then try again." = "Pon certificate.p7b e identity.pk8 en /var/mobile/Library/Showcase/mfi y vuelve a intentarlo.";
 "Try Again" = "Reintentar";
 "Ready for %@" = "Listo para %@";
 "Ready when you are" = "Listo cuando quieras";

@@ -21,8 +21,8 @@
 "Set Up Wi-Fi" = "Wi-Fiを設定";
 "Preparing" = "準備中";
 "Preparing…" = "準備中…";
-"Connect to the Internet" = "インターネットに接続してください";
-"Showcase needs the internet once to get ready." = "Showcaseの準備には一度インターネット接続が必要です。";
+"CarPlay certificate missing" = "CarPlay証明書がありません";
+"Put certificate.p7b and identity.pk8 in /var/mobile/Library/Showcase/mfi, then try again." = "certificate.p7bとidentity.pk8を/var/mobile/Library/Showcase/mfiに入れて、もう一度試してください。";
 "Try Again" = "もう一度試す";
 "Ready for %@" = "%@の準備ができました";
 "Ready when you are" = "いつでも開始できます";

@@ -7,17 +7,12 @@
 
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
-#include <arpa/inet.h>
-#include <ifaddrs.h>
-#include <net/if.h>
-#include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <unistd.h>
-#include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -25,7 +20,7 @@
 #include <time.h>
 #include <dispatch/dispatch.h>
 #include <notify.h>
-#include "baa_broker.h"
+#include "mfi_local.h"
 
 /* Connection progress for the Showcase setup screen. The app reads the
  * accumulated bit set from the notify state, so a late registration still
@@ -64,22 +59,9 @@ static const uint8_t kWifiSecurityType = 2;   /* 0=None, 1=WEP, 2=WPA/WPA2 */
  * The iPhone joins the hotspot as soon as it gets the Wi-Fi details, and
  * doesn't try again if it isn't there yet, so don't call it before. */
 #define NET_READY_PATH "/tmp/showcase_net_ready"
-#define BT_DOWN_PATH  "/tmp/showcase_bt_down"
 #define BT_ID_PATH    "/tmp/showcase_bt_id"
 
-#ifndef SHOWCASE_SEND_WIFI_CHANNEL
-#define SHOWCASE_SEND_WIFI_CHANNEL 0
-#endif
-
-#ifndef SHOWCASE_SEND_WIFI_BSSID
-#define SHOWCASE_SEND_WIFI_BSSID 0
-#endif
-
 #define WIFI_CONFIG_MAX_SENDS 5
-
-static int g_wifi_channel = 0;          /* 0 = unknown / omit */
-static uint8_t g_ap_bssid[6] = {0};
-static int g_have_ap_bssid = 0;
 
 static void parse_args(int argc, char *argv[]) {
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -95,26 +77,6 @@ static void parse_args(int argc, char *argv[]) {
         }
     }
 }
-
-/* ══════════════════════════════════════════════════
- *  AirPlay receiver identity — must match carplay_services_v5.m
- * ══════════════════════════════════════════════════ */
-static const char *kAirPlayDeviceId    = "90:B9:31:AC:86:A0";
-static const char *kAirPlayPublicKey   = "1b15f0ad62c894721c4097651801e62845451a183c8df8af7d6b20430823586f";
-static const char *kAirPlaySourceVer   = "280.33.8";
-static const uint32_t kAirPlayPort     = 7000;
-static const char *kWifiInterface      = "bridge100";
-
-/* Showcase compatibility: do not send the undeclared 0x4301 CarPlayStartSession
- * by default. The known-good trace succeeds without ever sending 0x4301; on
- * iPhone8,1 / iOS 15.8.3 the peer requests WiFi config before 0x4E0E, which
- * made the old code send 0x4301 and then the network phase never started.
- *
- * Keep this as an opt-in debug experiment only. Build with
- * -DSHOWCASE_ENABLE_4301=1 if you specifically want to test it. */
-#ifndef SHOWCASE_ENABLE_4301
-#define SHOWCASE_ENABLE_4301 0
-#endif
 
 /* ── BTstack API ── */
 typedef uint8_t bd_addr_t[6];
@@ -148,9 +110,8 @@ extern const void *hci_remote_name_request;
 static uint8_t sdp_rec[512];
 static uint8_t did_sdp_rec[256];
 static int setup_done = 0;
-static uint16_t active_cid = 0;
+static uint16_t active_cid = 0, active_handle = 0;
 static uint16_t rfcomm_mtu = 1007;
-static volatile sig_atomic_t bluetooth_handoff_requested = 0;
 static int iap2_detected = 0, link_established = 0, detect_count = 0;
 static uint8_t my_initial_psn = 0, my_next_psn = 0, peer_psn = 0;
 
@@ -158,9 +119,7 @@ static uint8_t my_initial_psn = 0, my_next_psn = 0, peer_psn = 0;
 static uint8_t local_bd_addr[6] = {0};
 static int have_local_addr = 0;
 
-/* ── BAA state ── */
-static uint8_t *baa_leaf_der = NULL, *baa_inter_der = NULL;
-static int baa_leaf_len = 0, baa_inter_len = 0, baa_ready = 0;
+static mfi_local_t *identity = NULL;    /* CarPlay certificate and its key */
 
 static uint8_t iap2_detect[] = { 0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10 };
 
@@ -183,6 +142,7 @@ static uint8_t peer_addr[6];            /* peer of the open channel, display ord
 static int have_peer = 0;
 static char peer_name[249];             /* from a remote name request, UTF-8 */
 static uint64_t page_timer[16];         /* opaque timer_source_t, zeroed */
+static uint64_t detect_timer[16];
 /* Service search pattern: the iPhone's iAP2 UUID 00000000-DECA-FADE-DECA-DEAFDECACAFE */
 static uint8_t iap2_device_pattern[] = {
     0x35, 0x11, 0x1C, 0x00, 0x00, 0x00, 0x00, 0xDE, 0xCA, 0xFA, 0xDE,
@@ -192,8 +152,6 @@ static void remember_peer_iphone(void);
 static void schedule_page(uint32_t milliseconds);
 
 /* ── State tracking ── */
-static int wifi_config_sent = 0;
-static int start_session_sent = 0;
 static int wifi_config_requested = 0;
 static int transport_notification_seen = 0;
 static int wifi_config_sent_pre_transport = 0;
@@ -205,13 +163,10 @@ static int wifi_config_retry_count = 0;
 static int mfi_auth_succeeded = 0;
 static int handoff_watchdog_armed = 0;
 static unsigned int handoff_generation = 0;
-static char wifi_ipv6[INET6_ADDRSTRLEN] = "";
 static int packet_debug_count = 0;
 
 static void reset_wireless_handoff_state(void) {
     handoff_generation++;
-    wifi_config_sent = 0;
-    start_session_sent = 0;
     wifi_config_requested = 0;
     transport_notification_seen = 0;
     wifi_config_sent_pre_transport = 0;
@@ -222,7 +177,6 @@ static void reset_wireless_handoff_state(void) {
     wifi_config_retry_count = 0;
     mfi_auth_succeeded = 0;
     handoff_watchdog_armed = 0;
-    wifi_ipv6[0] = '\0';
 }
 
 /* ═══════════════════════════════════════════════
@@ -280,13 +234,6 @@ static void pb_u16(PB *pb, uint16_t id, uint16_t v) {
     pb->buf[pb->off++]=(id>>8); pb->buf[pb->off++]=id&0xFF;
     pb->buf[pb->off++]=(v>>8); pb->buf[pb->off++]=v&0xFF;
 }
-static void pb_u32(PB *pb, uint16_t id, uint32_t v) {
-    pb_ensure(pb, 8);
-    pb->buf[pb->off++]=0; pb->buf[pb->off++]=8;
-    pb->buf[pb->off++]=(id>>8); pb->buf[pb->off++]=id&0xFF;
-    pb->buf[pb->off++]=(v>>24)&0xFF; pb->buf[pb->off++]=(v>>16)&0xFF;
-    pb->buf[pb->off++]=(v>>8)&0xFF;  pb->buf[pb->off++]=v&0xFF;
-}
 static void pb_none(PB *pb, uint16_t id) {
     pb_ensure(pb, 4);
     pb->buf[pb->off++]=0; pb->buf[pb->off++]=4;
@@ -310,26 +257,6 @@ static int pb_grp_begin(PB *pb, uint16_t id) {
 }
 static void pb_grp_end(PB *pb, int lo) {
     int t=pb->off-lo; pb->buf[lo]=(t>>8); pb->buf[lo+1]=t&0xFF;
-}
-
-/* ═══════════════════════════════════════════════
- *  Preheated BAA certificate from the entitled local broker
- * ═══════════════════════════════════════════════ */
-static void issue_baa_cert(void) {
-    printf("[BAA] Loading preheated certificate from Showcase...\n");
-    int rc = -1;
-    for (int attempt = 0; attempt < 30 && rc != 0; attempt++) {
-        rc = baa_broker_get_certs(&baa_leaf_der, &baa_leaf_len,
-                                  &baa_inter_der, &baa_inter_len);
-        if (rc != 0) usleep(100000);
-    }
-    if (rc == 0) {
-        baa_ready = 1;
-        printf("[BAA] Leaf=%d Inter=%d — preheated and ready\n",
-               baa_leaf_len, baa_inter_len);
-    } else {
-        printf("[BAA] Could not retrieve preheated certificate (rc=%d)\n", rc);
-    }
 }
 
 /* ═══════════════════════════════════════════════
@@ -534,7 +461,7 @@ static void page_timer_fired(void *timer) {
 }
 
 static void schedule_page(uint32_t milliseconds) {
-    if (!page_known || bluetooth_handoff_requested) return;
+    if (!page_known) return;
     if (timer_armed) run_loop_remove_timer(page_timer);
     run_loop_set_timer_handler(page_timer, page_timer_fired);
     run_loop_set_timer(page_timer, milliseconds);
@@ -543,7 +470,7 @@ static void schedule_page(uint32_t milliseconds) {
 }
 
 static void page_iphone(void) {
-    if (!page_known || active_cid || page_busy || bluetooth_handoff_requested) return;
+    if (!page_known || active_cid || page_busy) return;
     if (access(NET_READY_PATH, F_OK) != 0) {
         schedule_page(200);
         return;
@@ -608,31 +535,28 @@ static void send_control_msg(uint16_t msg_id, uint8_t *params, int params_len) {
  *  Auth
  * ═══════════════════════════════════════════════ */
 static void send_auth_cert(void) {
-    if(!baa_ready) return;
+    size_t length = 0;
+    const uint8_t *certificate = mfi_local_certificate(identity, &length);
     PB pb; pb_init(&pb,2048);
     /* One param only: param 0 is the MFi certificate blob, sent verbatim.
      * The phone rejects the message outright (0xAA04 AuthFailed) when the
      * certificate is followed by extra params, so do not add a count or an
      * intermediate — a standalone identity has neither. */
-    pb_blob(&pb,0x0000,baa_leaf_der,baa_leaf_len);
+    pb_blob(&pb,0x0000,certificate,(int)length);
     send_control_msg(0xAA01,pb.buf,pb.off); pb_free(&pb);
 }
 
 static void send_auth_response(uint8_t *chal, int clen) {
-    uint8_t *sig = NULL;
-    int sigLen = 0;
-    int rc = baa_broker_sign(chal, (uint32_t)clen, &sig, &sigLen);
-    if (rc != 0) {
-        printf("[AA03] BAA broker sign FAIL: %d\n", rc);
+    uint8_t sig[MFI_LOCAL_SIGNATURE_BYTES];
+    int sigLen = mfi_local_sign(identity, chal, (size_t)clen, sig, sizeof(sig));
+    if (sigLen <= 0) {
+        printf("[AA03] Signing the challenge FAILED\n");
         return;
     }
-    @autoreleasepool {
-        printf("[AA03] Sig: %d bytes\n", sigLen);
-        PB pb; pb_init(&pb,256);
-        pb_blob(&pb,0x0000,sig,sigLen);
-        send_control_msg(0xAA03,pb.buf,pb.off); pb_free(&pb);
-    }
-    free(sig);
+    printf("[AA03] Sig: %d bytes\n", sigLen);
+    PB pb; pb_init(&pb,256);
+    pb_blob(&pb,0x0000,sig,sigLen);
+    send_control_msg(0xAA03,pb.buf,pb.off); pb_free(&pb);
 }
 
 /* ═══════════════════════════════════════════════
@@ -642,8 +566,6 @@ static void send_auth_response(uint8_t *chal, int clen) {
  *    Param 0x0001 = SSID (UTF-8 + NUL)
  *    Param 0x0002 = Passphrase (UTF-8 + NUL)
  *    Param 0x0003 = SecurityType (1 byte enum)
- *    Param 0x0004 = Channel (debug only, when discovered)
- *    Param 0x0005 = AccessoryBSSID (debug only, when discovered)
  * ═══════════════════════════════════════════════ */
 static int send_accessory_wifi_config(const char *phase) {
     if (wifi_config_send_count >= WIFI_CONFIG_MAX_SENDS) {
@@ -664,30 +586,9 @@ static int send_accessory_wifi_config(const char *phase) {
     /* Param 3: SecurityType — 1 byte (0=None, 1=WEP, 2=WPA/WPA2) */
     pb_u8(&pb, 0x0003, kWifiSecurityType);
 
-    char channel_log[32];
-    char bssid_log[64];
-    strcpy(channel_log, "omitted");
-    strcpy(bssid_log, "omitted");
-
-#if SHOWCASE_SEND_WIFI_CHANNEL
-    if (g_wifi_channel > 0) {
-        pb_u8(&pb, 0x0004, (uint8_t)g_wifi_channel);
-        snprintf(channel_log, sizeof(channel_log), "real:%d", g_wifi_channel);
-    }
-#endif
-
-#if SHOWCASE_SEND_WIFI_BSSID
-    if (g_have_ap_bssid) {
-        pb_blob(&pb, 0x0005, g_ap_bssid, sizeof(g_ap_bssid));
-        snprintf(bssid_log, sizeof(bssid_log), "real:%02X:%02X:%02X:%02X:%02X:%02X",
-                 g_ap_bssid[0], g_ap_bssid[1], g_ap_bssid[2],
-                 g_ap_bssid[3], g_ap_bssid[4], g_ap_bssid[5]);
-    }
-#endif
-
     printf("[WIFI] Sending %s 0x5703\n", phase ? phase : "UNKNOWN minimal");
-    printf("[WIFI] 0x5703 fields: SSID=\"%s\" PASS=****** SEC=%d CH=%s BSSID=%s\n",
-           kWifiSSID, kWifiSecurityType, channel_log, bssid_log);
+    printf("[WIFI] 0x5703 fields: SSID=\"%s\" PASS=****** SEC=%d\n",
+           kWifiSSID, kWifiSecurityType);
     printf("[WIFI] state before 0x5703: requested=%d transport_seen=%d "
            "pre_sent=%d post_sent=%d send_count=%d retry_count=%d\n",
            wifi_config_requested,
@@ -701,7 +602,6 @@ static int send_accessory_wifi_config(const char *phase) {
 
     send_control_msg(0x5703, pb.buf, pb.off);
     pb_free(&pb);
-    wifi_config_sent = 1;
     bt_progress(BT_PROGRESS_WIFI_SENT);
     wifi_config_send_count++;
     return 1;
@@ -758,7 +658,7 @@ static void send_identification_info(void) {
     /* msgs_sent: what WE send to the iPhone
      * NOTE: 0x4301 (CarPlayStartSession) intentionally NOT declared here.
      * iPhone 16 Pro / iOS 18 rejects identification if 0x4301 is in msgs_sent.
-     * We still SEND 0x4301 as an undeclared message after the handshake. */
+     * Sending it undeclared made an iPhone 6s never start the Wi-Fi phase. */
     static const uint16_t msgs_sent[] = {
         0xAA01, 0xAA03,             /* Auth cert + response */
         0x4E01,                     /* BluetoothComponentInformation */
@@ -856,113 +756,6 @@ static void send_bt_component_info(void) {
 }
 
 /* ═══════════════════════════════════════════════
- *  0x4301: CarPlayStartSession ("stealth" — not declared in identification)
- *
- *  Based on CarPlay Simulator RE. The simulator sends this message with:
- *    0x0001 = WirelessAttributes (GROUP):
- *      0x0000 = WiFiSSID (utf8)
- *      0x0001 = Passphrase (utf8)
- *      0x0002 = Channel (u8)
- *      0x0003 = IPAddress (utf8, link-local IPv6)
- *    0x0002 = Port (u32, 7000)
- *    0x0003 = DeviceIdentifier (utf8, MAC)
- *    0x0004 = PublicKey (utf8, hex ed25519 pk)
- *    0x0005 = SourceVersion (utf8)
- * ═══════════════════════════════════════════════ */
-static bool refresh_wifi_ipv6(void) {
-    struct ifaddrs *ifa = NULL, *it = NULL;
-    wifi_ipv6[0] = '\0';
-
-    if (getifaddrs(&ifa) != 0) {
-        perror("getifaddrs");
-        return false;
-    }
-
-    const char *ifaces[] = {kWifiInterface, "ap1", "en0", NULL};
-    for (int idx = 0; ifaces[idx] != NULL; idx++) {
-        for (it = ifa; it != NULL; it = it->ifa_next) {
-            if (!it->ifa_name || strcmp(it->ifa_name, ifaces[idx]) != 0 || !it->ifa_addr)
-                continue;
-            if (it->ifa_addr->sa_family == AF_INET6) {
-                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)it->ifa_addr;
-                if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) continue;
-                inet_ntop(AF_INET6, &sin6->sin6_addr, wifi_ipv6, sizeof(wifi_ipv6));
-                freeifaddrs(ifa);
-                return true;
-            }
-        }
-    }
-    freeifaddrs(ifa);
-    return false;
-}
-
-static void send_carplay_start_session(const char *reason) {
-#if !SHOWCASE_ENABLE_4301
-    /* Do not send 0x4301 in production. Wireless CarPlay proceeds from the
-     * standard 0x5703 WiFi config + Bonjour/AirPlay path. The known-good log
-     * never emits 0x4301; emitting it after 0x5703 on some peers appears to
-     * abort/suppress the network phase. */
-    printf("[SS] 0x4301 suppressed (%s) — using standard WiFi/Bonjour handoff\n", reason);
-    return;
-#else
-    if (start_session_sent) return;
-    if (!wifi_config_sent) {
-        printf("[SS] 0x4301 deferred (%s) — wifi config not yet sent\n", reason);
-        return;
-    }
-
-    /* Try to get the link-local IPv6 address */
-    if (wifi_ipv6[0] == '\0') refresh_wifi_ipv6();
-    if (wifi_ipv6[0] == '\0') {
-        printf("[SS] WARNING: no IPv6 on %s — sending 0x4301 without IPAddress\n", kWifiInterface);
-    }
-
-    PB pb; pb_init(&pb, 512);
-
-    /* WirelessAttributes group */
-    {
-        int g = pb_grp_begin(&pb, 0x0001);
-        pb_utf8(&pb, 0x0000, kWifiSSID);
-        pb_utf8(&pb, 0x0001, kWifiPassword);
-#if SHOWCASE_SEND_WIFI_CHANNEL
-        if (g_wifi_channel > 0) pb_u8(&pb, 0x0002, (uint8_t)g_wifi_channel);
-#endif
-        if (wifi_ipv6[0] != '\0') {
-            pb_utf8(&pb, 0x0003, wifi_ipv6);
-        }
-        pb_grp_end(&pb, g);
-    }
-
-    pb_u32(&pb, 0x0002, kAirPlayPort);
-    pb_utf8(&pb, 0x0003, kAirPlayDeviceId);
-    pb_utf8(&pb, 0x0004, kAirPlayPublicKey);
-    pb_utf8(&pb, 0x0005, kAirPlaySourceVer);
-
-    printf("[SS] *** Sending 0x4301 CarPlayStartSession (%s) ***\n", reason);
-    printf("[SS]   deviceID: %s\n", kAirPlayDeviceId);
-    printf("[SS]   port: %u\n", kAirPlayPort);
-    printf("[SS]   wifi IPv6: %s\n", wifi_ipv6[0] ? wifi_ipv6 : "(none)");
-    printf("[SS]   srcvers: %s\n", kAirPlaySourceVer);
-#if SHOWCASE_SEND_WIFI_CHANNEL
-    char ss_channel_log[32];
-    if (g_wifi_channel > 0) {
-        snprintf(ss_channel_log, sizeof(ss_channel_log), "real:%d", g_wifi_channel);
-    } else {
-        strcpy(ss_channel_log, "omitted");
-    }
-#else
-    char ss_channel_log[32] = "omitted";
-#endif
-    printf("[SS]   SSID: %s  channel: %s\n", kWifiSSID, ss_channel_log);
-
-    send_control_msg(0x4301, pb.buf, pb.off);
-    pb_free(&pb);
-    start_session_sent = 1;
-    printf("[SS] *** 0x4301 sent — iPhone should now connect to port 7000 ***\n");
-#endif
-}
-
-/* ═══════════════════════════════════════════════
  *  Detect
  * ═══════════════════════════════════════════════ */
 static void send_detect(void) {
@@ -972,21 +765,45 @@ static void send_detect(void) {
     printf("[DET] #%d\n",detect_count);
 }
 
-static void alarm_handler(int sig) {
-    (void)sig;
-    if(active_cid&&!iap2_detected&&detect_count<10){send_detect();alarm(1);}
+/* Repeat the hello every second until the iPhone answers, ten times at most. */
+static void arm_detect_timer(void);
+
+static void detect_timer_fired(void *timer) {
+    (void)timer;
+    if (!active_cid || iap2_detected || detect_count >= 10) return;
+    send_detect();
+    arm_detect_timer();
 }
 
-static void bluetooth_handoff_signal_handler(int sig) {
-    (void)sig;
-    /* Async-signal-safe: the BTstack run-loop timer consumes this flag. */
-    bluetooth_handoff_requested = 1;
+static void arm_detect_timer(void) {
+    run_loop_remove_timer(detect_timer);
+    run_loop_set_timer_handler(detect_timer, detect_timer_fired);
+    run_loop_set_timer(detect_timer, 1000);
+    run_loop_add_timer(detect_timer);
 }
 
 /* ═══════════════════════════════════════════════
  *  Control message handler
  * ═══════════════════════════════════════════════ */
+/* Reads the parameter at *off and moves past it. False at the end of the
+ * message, and when a length doesn't fit: it comes from the peer, unchecked. */
+static bool next_param(const uint8_t *params, int plen, int *off,
+                       uint16_t *id, const uint8_t **data, int *length) {
+    if (*off + 4 > plen) return false;
+    const uint8_t *p = params + *off;
+    int total = (p[0] << 8) | p[1];
+    if (total < 4 || total > plen - *off) return false;
+    *id = (uint16_t)((p[2] << 8) | p[3]);
+    *data = p + 4;
+    *length = total - 4;
+    *off += total;
+    return true;
+}
+
 static void handle_ctrl_msg(uint16_t msg_id, uint8_t *params, int plen) {
+    int off = 0, length = 0;        /* next_param position */
+    uint16_t id = 0;
+    const uint8_t *data = NULL;
     printf("[CTRL] msg=0x%04X (%d bytes)\n", msg_id, plen);
 
     switch (msg_id) {
@@ -1025,32 +842,22 @@ static void handle_ctrl_msg(uint16_t msg_id, uint8_t *params, int plen) {
         break;
     case 0x1D03:
         printf("[CP] *** IdentificationRejected! ***\n");
-        {
-            int off=0;
-            while(off+4<=plen) {
-                uint16_t pl=(params[off]<<8)|params[off+1];
-                uint16_t pid=(params[off+2]<<8)|params[off+3];
-                const char *names[]={
-                    "Name","ModelIdentifier","Manufacturer","SerialNumber",
-                    "FirmwareVersion","HardwareVersion","MessagesSentByAccessory",
-                    "MessagesReceivedFromDevice","PowerProvidingCapability",
-                    "MaximumCurrentDrawnFromDevice","SupportedExternalAccessoryProtocol",
-                    "AppMatchTeamID","CurrentLanguage","SupportedLanguage",
-                    "UARTTransportComponent","USBDeviceTransportComponent",
-                    "USBHostTransportComponent","BluetoothTransportComponent",
-                    "iAP2HIDComponent","?(19)","VehicleInformationComponent",
-                    "VehicleStatusComponent","LocationInformationComponent",
-                    "USBHostHIDComponent","WirelessCarPlayTransportComponent"
-                };
-                const char *name = pid<25 ? names[pid] : "?";
-                printf("[REJECT] Param 0x%04X (%s)\n", pid, name);
-                if (pl > 4) {
-                    printf("  data:");
-                    for (int i=4; i<pl && i<20; i++) printf(" %02X", params[off+i]);
-                    printf("\n");
-                }
-                off += (pl>0?pl:4);
-            }
+        while (next_param(params, plen, &off, &id, &data, &length)) {
+            static const char *const names[]={
+                "Name","ModelIdentifier","Manufacturer","SerialNumber",
+                "FirmwareVersion","HardwareVersion","MessagesSentByAccessory",
+                "MessagesReceivedFromDevice","PowerProvidingCapability",
+                "MaximumCurrentDrawnFromDevice","SupportedExternalAccessoryProtocol",
+                "AppMatchTeamID","CurrentLanguage","SupportedLanguage",
+                "UARTTransportComponent","USBDeviceTransportComponent",
+                "USBHostTransportComponent","BluetoothTransportComponent",
+                "iAP2HIDComponent","?(19)","VehicleInformationComponent",
+                "VehicleStatusComponent","LocationInformationComponent",
+                "USBHostHIDComponent","WirelessCarPlayTransportComponent"
+            };
+            printf("[REJECT] Param 0x%04X (%s)", id, id<25 ? names[id] : "?");
+            for (int i=0; i<length && i<16; i++) printf(" %02X", data[i]);
+            printf("\n");
         }
         break;
 
@@ -1060,13 +867,12 @@ static void handle_ctrl_msg(uint16_t msg_id, uint8_t *params, int plen) {
         wifi_config_requested = 1;
         printf("[CP] *** RequestAccessoryWiFiConfigInfo #%d ***\n", wifi_config_request_count);
         printf("[CP]     state before 0x5702 handling: requested=%d transport_seen=%d "
-               "pre_sent=%d post_sent=%d wcp_connecting_seen=%d start_session_sent=%d\n",
+               "pre_sent=%d post_sent=%d wcp_connecting_seen=%d\n",
                wifi_config_requested,
                transport_notification_seen,
                wifi_config_sent_pre_transport,
                wifi_config_sent_post_transport,
-               wireless_carplay_connecting_seen,
-               start_session_sent);
+               wireless_carplay_connecting_seen);
 
         if (transport_notification_seen) {
             printf("[WIFI] 0x5702 after 0x4E0E: sending POST-TRANSPORT retry minimal 0x5703 retry=%d\n",
@@ -1084,30 +890,6 @@ static void handle_ctrl_msg(uint16_t msg_id, uint8_t *params, int plen) {
         }
         break;
 
-    /* 0x4300 — CarPlayAvailability: not declared in identification, but handle
-     * it anyway in case the iPhone sends it. This is the "stealth" approach. */
-    case 0x4300: {
-        printf("[CP] *** CarPlayAvailability (0x4300) ***\n");
-        printf("[CP] Raw data (%d bytes):", plen);
-        for(int i=0;i<plen&&i<128;i++) printf(" %02X",params[i]);
-        printf("\n");
-        /* Parse status if present */
-        if (plen >= 5) {
-            int off_ca = 0;
-            while(off_ca + 4 <= plen) {
-                uint16_t pl_ca = (params[off_ca]<<8)|params[off_ca+1];
-                uint16_t pid_ca = (params[off_ca+2]<<8)|params[off_ca+3];
-                if (pid_ca == 0x0000 && pl_ca >= 5) {
-                    printf("[CP] CarPlay availability status = %d\n", params[off_ca+4]);
-                }
-                off_ca += (pl_ca > 0 ? pl_ca : 4);
-            }
-        }
-        /* Try to send start-session in response */
-        send_carplay_start_session("CarPlayAvailability");
-        break;
-    }
-
     case 0x4E0B:
         printf("[CP] DeviceTimeUpdate\n");
         break;
@@ -1118,35 +900,20 @@ static void handle_ctrl_msg(uint16_t msg_id, uint8_t *params, int plen) {
         printf("[CP] Raw data (%d bytes):", plen);
         for(int i=0;i<plen&&i<128;i++) printf(" %02X",params[i]);
         printf("\n");
-        if(plen>0){
-            int off4e=0;
-            while(off4e+4<=plen) {
-                uint16_t pl4=(params[off4e]<<8)|params[off4e+1];
-                uint16_t pid4=(params[off4e+2]<<8)|params[off4e+3];
-                printf("[CP]   param 0x%04X len=%d", pid4, pl4-4);
-                if (pid4==0x0000 && pl4>=5) {
-                    uint8_t st = params[off4e+4];
-                    const char *status_names[] = {
-                        "Idle/NotReady", "Connecting", "Connected", "Error",
-                        "Disconnecting", "Disconnected"
-                    };
-                    const char *sn = (st < 6) ? status_names[st] : "Unknown";
-                    printf(" → WirelessCarPlay status = %d (%s)", st, sn);
-                    if (st == 1) {
-                        wireless_carplay_connecting_seen = 1;
-                    }
-                } else if (pid4==0x0001 && pl4>=6) {
-                    uint16_t tid = (params[off4e+4]<<8)|params[off4e+5];
-                    printf(" → TransportComponentID = %d", tid);
-                }
-                if (pl4 > 4) {
-                    printf(" [");
-                    for(int j=4;j<pl4&&j<20;j++) printf("%02X",params[off4e+j]);
-                    printf("]");
-                }
-                printf("\n");
-                off4e += (pl4>0?pl4:4);
+        while (next_param(params, plen, &off, &id, &data, &length)) {
+            printf("[CP]   param 0x%04X len=%d", id, length);
+            if (id==0x0000 && length>=1) {
+                static const char *const status_names[] = {
+                    "Idle/NotReady", "Connecting", "Connected", "Error",
+                    "Disconnecting", "Disconnected"
+                };
+                printf(" → WirelessCarPlay status = %d (%s)", data[0],
+                       data[0] < 6 ? status_names[data[0]] : "Unknown");
+                if (data[0] == 1) wireless_carplay_connecting_seen = 1;
+            } else if (id==0x0001 && length>=2) {
+                printf(" → TransportComponentID = %d", (data[0]<<8)|data[1]);
             }
+            printf("\n");
         }
         printf("[CP] 0x4E0D summary: wireless_carplay_connecting_seen=%d "
                "requested=%d transport_seen=%d pre_sent=%d post_sent=%d\n",
@@ -1156,7 +923,6 @@ static void handle_ctrl_msg(uint16_t msg_id, uint8_t *params, int plen) {
                wifi_config_sent_pre_transport,
                wifi_config_sent_post_transport);
         printf("[CP] -> NETWORK PHASE - iPhone should be switching to WiFi via iAP2 handoff\n");
-        printf("[CP] -> 0x5703 production fields omit channel/BSSID unless debug flags provide real values\n");
         printf("[CP] -> Waiting for iPhone to auto-join AP and discover _airplay._tcp\n");
         maybe_start_handoff_watchdog();
         break;
@@ -1167,33 +933,16 @@ static void handle_ctrl_msg(uint16_t msg_id, uint8_t *params, int plen) {
         printf("[CP] Raw data (%d bytes):", plen);
         for(int i=0;i<plen&&i<128;i++) printf(" %02X",params[i]);
         printf("\n");
-        if(plen>0){
-            int off4e2=0;
-            while(off4e2+4<=plen) {
-                uint16_t pl4=(params[off4e2]<<8)|params[off4e2+1];
-                uint16_t pid4=(params[off4e2+2]<<8)|params[off4e2+3];
-                printf("[CP]   param 0x%04X len=%d", pid4, pl4-4);
-                if (pid4==0x0000 && pl4>=6) {
-                    /* TransportComponentIdentifier */
-                    uint16_t tid = (params[off4e2+4]<<8)|params[off4e2+5];
-                    printf(" → TransportComponentID = %d", tid);
-                }
-                if (pid4==0x0001 && pl4>=10) {
-                    /* TransportIdentifier — should be iPhone's WiFi MAC */
-                    printf(" → DeviceTransportID = ");
-                    for(int j=4;j<pl4;j++) {
-                        if(j>4) printf(":");
-                        printf("%02X",params[off4e2+j]);
-                    }
-                }
-                if (pl4 > 4) {
-                    printf(" [");
-                    for(int j=4;j<pl4&&j<20;j++) printf("%02X",params[off4e2+j]);
-                    printf("]");
-                }
-                printf("\n");
-                off4e2 += (pl4>0?pl4:4);
+        while (next_param(params, plen, &off, &id, &data, &length)) {
+            printf("[CP]   param 0x%04X len=%d", id, length);
+            if (id==0x0000 && length>=2) {
+                printf(" → TransportComponentID = %d", (data[0]<<8)|data[1]);
+            } else if (id==0x0001 && length>=6) {
+                /* TransportIdentifier — should be iPhone's WiFi MAC */
+                printf(" → DeviceTransportID =");
+                for(int j=0;j<length;j++) printf(" %02X",data[j]);
             }
+            printf("\n");
         }
         printf("[CP] → iPhone told us its WiFi transport identifier\n");
         transport_notification_seen = 1;
@@ -1209,12 +958,6 @@ static void handle_ctrl_msg(uint16_t msg_id, uint8_t *params, int plen) {
             wifi_config_sent_post_transport = 1;
             maybe_start_handoff_watchdog();
         }
-
-        /* This is the key trigger point. After 0x4E0E, the iPhone is about to
-         * join our WiFi. Send 0x4301 CarPlayStartSession with the receiver's
-         * connection details so the iPhone knows WHERE to connect for AirPlay.
-         * Send immediately — RFCOMM may close shortly after. */
-        send_carplay_start_session("post-0x4E0E");
         break;
     }
 
@@ -1240,21 +983,13 @@ static void handle_ctrl_msg(uint16_t msg_id, uint8_t *params, int plen) {
             printf("\n");
         }
         /* Parse: param 0x0000=protocol_id(u8), param 0x0001=session_id(u16 BE) */
-        uint8_t ea_protocol_id = 0;
         uint16_t ea_session_id = 0;
-        {
-            int off_ea = 0;
-            while(off_ea + 4 <= plen) {
-                uint16_t pl_ea = (params[off_ea]<<8)|params[off_ea+1];
-                uint16_t pid_ea = (params[off_ea+2]<<8)|params[off_ea+3];
-                if(pid_ea == 0x0000 && pl_ea >= 5) {
-                    ea_protocol_id = params[off_ea+4];
-                    printf("[EA] protocol_id = %d\n", ea_protocol_id);
-                } else if(pid_ea == 0x0001 && pl_ea >= 6) {
-                    ea_session_id = (params[off_ea+4]<<8)|params[off_ea+5];
-                    printf("[EA] session_id = %d\n", ea_session_id);
-                }
-                off_ea += (pl_ea > 0 ? pl_ea : 4);
+        while (next_param(params, plen, &off, &id, &data, &length)) {
+            if(id == 0x0000 && length >= 1) {
+                printf("[EA] protocol_id = %d\n", data[0]);
+            } else if(id == 0x0001 && length >= 2) {
+                ea_session_id = (data[0]<<8)|data[1];
+                printf("[EA] session_id = %d\n", ea_session_id);
             }
         }
         /* Respond with 0xEA03 StatusExternalAccessoryProtocolSession
@@ -1269,8 +1004,6 @@ static void handle_ctrl_msg(uint16_t msg_id, uint8_t *params, int plen) {
             send_control_msg(0xEA03, rpb.buf, rpb.off);
             pb_free(&rpb);
         }
-        /* Also try start-session from EAP context */
-        send_carplay_start_session("EAP-session-started");
         break;
     }
 
@@ -1328,7 +1061,7 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
     if(type==7) {
         if(sz>=6&&memcmp(pkt,iap2_detect,6)==0&&!iap2_detected) {
             printf("[CP] *** DETECT ECHO ***\n");
-            iap2_detected=1; alarm(0);
+            iap2_detected=1;
             srand(time(NULL));
             my_initial_psn=(rand()%254)+1;
             if (my_initial_psn == 0xFF) my_initial_psn = 0x7F;
@@ -1423,10 +1156,6 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
         break;
     case 0x04: {
         bd_addr_t a;memcpy(a,&pkt[2],6);
-        if (bluetooth_handoff_requested) {
-            printf("[HANDOFF] ignoring Bluetooth reconnect after Wi-Fi handoff\n");
-            break;
-        }
 #ifdef SHOWCASE_ROOTLESS
         print_hci_addr("[CP] CONN REQ from ", &pkt[2]);
         printf(" (daemon auto-accept)\n");
@@ -1443,6 +1172,8 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
     case 0x05:
         printf("[CP] Disconnected handle=0x%04X reason=0x%02X\n",
                sz > 4 ? R16(pkt,3) : 0, sz > 5 ? pkt[5] : 0xff);
+        /* Another iPhone left, for example one that was just turned away. */
+        if (active_cid && sz > 4 && R16(pkt,3) != active_handle) break;
         active_cid=0;iap2_detected=0;link_established=0;reset_wireless_handoff_state();
         schedule_page(PAGE_RETRY_MS);
         break;
@@ -1534,9 +1265,11 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
         uint8_t a[6];
         for(int i=0;i<6;i++) a[i]=pkt[7-i];
         /* Another iPhone is chosen: a known one that reaches out on its own
-         * is turned away. New iPhones still get through so they can pair. */
-        if (page_known && memcmp(a, page_addr, 6) && iphone_is_known(a)) {
-            printf("[CP] RFCOMM IN from %02X:%02X:%02X:%02X:%02X:%02X declined; another iPhone is chosen\n",
+         * is turned away. New iPhones still get through so they can pair, but
+         * not while one is connected: there is only one session. */
+        if ((active_cid && memcmp(a, peer_addr, 6)) ||
+            (page_known && memcmp(a, page_addr, 6) && iphone_is_known(a))) {
+            printf("[CP] RFCOMM IN from %02X:%02X:%02X:%02X:%02X:%02X declined; another iPhone is in use or chosen\n",
                    a[0], a[1], a[2], a[3], a[4], a[5]);
             bt_send_cmd(&rfcomm_decline_connection,c,0);
             break;
@@ -1556,19 +1289,19 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
             have_peer=1;
             peer_name[0]=0;
             bt_send_cmd(&hci_remote_name_request, peer_addr, 1, 0, 0);
-            active_cid=R16(pkt,12);rfcomm_mtu=R16(pkt,14);
+            active_handle=R16(pkt,9);active_cid=R16(pkt,12);rfcomm_mtu=R16(pkt,14);
             iap2_detected=0;link_established=0;detect_count=0;reset_wireless_handoff_state();
             printf("[CP] RFCOMM OPEN cid=0x%04x mtu=%d\n",active_cid,rfcomm_mtu);
             bt_progress(BT_PROGRESS_CONNECTED);
             usleep(100000);
             send_detect();
-            signal(SIGALRM,alarm_handler);
-            alarm(1);
+            arm_detect_timer();
         }
         break;
     case 0x81:
-        printf("[CP] RFCOMM CLOSED\n");
-        alarm(0);active_cid=0;iap2_detected=0;link_established=0;reset_wireless_handoff_state();
+        printf("[CP] RFCOMM CLOSED cid=0x%04x\n", sz > 3 ? R16(pkt,2) : 0);
+        if (active_cid && sz > 3 && R16(pkt,2) != active_cid) break;
+        active_cid=0;iap2_detected=0;link_established=0;reset_wireless_handoff_state();
         schedule_page(PAGE_RETRY_MS);
         break;
     }
@@ -1580,27 +1313,19 @@ int main(int argc, char *argv[]) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IOLBF, 0);
     unlink(BT_READY_PATH);
-    unlink(BT_DOWN_PATH);
     unlink(BT_ID_PATH);
-    signal(SIGUSR1, bluetooth_handoff_signal_handler);
     bt_progress(0);
     parse_args(argc, argv);
     @autoreleasepool {
         printf("[CP] Showcase / carplay_bt\n");
         printf("[CP] Name=%s  SSID=\"%s\"\n", kDeviceName, kWifiSSID);
-        printf("[CP] WiFi: SSID=\"%s\" SEC=%d CH=omitted BSSID=omitted\n",
-               kWifiSSID, kWifiSecurityType);
-        printf("[CP] AirPlay: deviceid=%s port=%u srcvers=%s\n",
-               kAirPlayDeviceId, kAirPlayPort, kAirPlaySourceVer);
-        printf("[CP] Strategy: identification unchanged (working v40)\n");
-        printf("[CP]           0x4301 disabled by default; using 0x5703 + Bonjour handoff\n");
-        printf("[CP]           REAL FIX: HKPairingAndEncrypt enabled in services\n");
         printf("[CP] *** Ensure AP \"%s\" + carplay_services are running! ***\n\n",
                kWifiSSID);
 
-        issue_baa_cert();
-        if(!baa_ready){
-            printf("[CP] FATAL: No BAA cert\n");
+        char why[256] = "";
+        identity = mfi_local_load_installed(why, sizeof(why));
+        if (!identity) {
+            printf("[CP] FATAL: no CarPlay certificate: %s\n", why);
             return 1;
         }
 

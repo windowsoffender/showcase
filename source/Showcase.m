@@ -51,7 +51,6 @@
 #include <objc/message.h>
 #include <mach/mach_time.h>
 #include <notify.h>
-#include "baa_broker.h"
 
 extern char **environ;
 
@@ -190,6 +189,9 @@ static void ip_log(const char *fmt, ...) {
 static void ip_log_open(void) {
     mkdir("/var/mobile/Library/Showcase", 0755);
     mkdir(LOG_DIR, 0755);
+    struct stat st;
+    if (stat(APP_LOG, &st) == 0 && st.st_size > 5 * 1024 * 1024)
+        rename(APP_LOG, APP_LOG ".prev");
     g_logfile = fopen(APP_LOG, "a");
     if (g_logfile) {
         fprintf(g_logfile, "\n══════════════ Showcase launch ══════════════\n");
@@ -1828,6 +1830,17 @@ static void disable_btstack_hci_logging(void) {
  * Process spawn helpers
  * ═══════════════════════════════════════════════════════════════ */
 
+/* The Wi-Fi password is on some command lines; keep it out of the log. */
+static void log_command(const char *how, const char *path, char *const argv[]) {
+    char line[1024];
+    int used = snprintf(line, sizeof(line), "%s", path);
+    for (int i = 1; argv[i] && used < (int)sizeof(line); i++) {
+        bool secret = !strcmp(argv[i - 1], "--pass") || !strcmp(argv[i - 1], "-p");
+        used += snprintf(line + used, sizeof(line) - used, " %s", secret ? "******" : argv[i]);
+    }
+    ip_log("%s: %s", how, line);
+}
+
 static int run_blocking(const char *path, char *const argv[]) {
     pid_t pid;
     int status;
@@ -1837,13 +1850,7 @@ static int run_blocking(const char *path, char *const argv[]) {
     posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
 
-    NSMutableString *cmdline = [NSMutableString stringWithUTF8String:path];
-    for (int i = 1; argv[i] != NULL; i++) {
-        BOOL redacted = (i > 1 &&
-            (!strcmp(argv[i - 1], "--pass") || !strcmp(argv[i - 1], "-p")));
-        [cmdline appendFormat:@" %s", redacted ? "******" : argv[i]];
-    }
-    ip_log("run_blocking: %s (uid=%u euid=%u)", [cmdline UTF8String], getuid(), geteuid());
+    log_command("run_blocking", path, argv);
 
     int err = posix_spawn(&pid, path, &actions, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&actions);
@@ -1879,9 +1886,7 @@ static pid_t spawn_daemon(const char *path, char *const argv[], const char *logf
         return 0;
     }
 
-    NSMutableString *cmdline = [NSMutableString stringWithUTF8String:path];
-    for (int i = 1; argv[i] != NULL; i++) [cmdline appendFormat:@" %s", argv[i]];
-    ip_log("spawn_daemon: %s", [cmdline UTF8String]);
+    log_command("spawn_daemon", path, argv);
 
     pid_t pid = 0;
     posix_spawn_file_actions_t actions;
@@ -2022,7 +2027,7 @@ static void kill_pid(pid_t pid) {
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 }
 
-static void signal_processes_named(const char *name, int sig, pid_t preservedPid) {
+static void signal_processes_named(const char *name, int sig) {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t len = 0;
     if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return;
@@ -2039,7 +2044,7 @@ static void signal_processes_named(const char *name, int sig, pid_t preservedPid
     for (int i = 0; i < count; i++) {
         pid_t pid = procs[i].kp_proc.p_pid;
         const char *comm = procs[i].kp_proc.p_comm;
-        if (pid <= 0 || pid == self || pid == preservedPid) continue;
+        if (pid <= 0 || pid == self) continue;
         if (strcmp(comm, name) != 0) continue;
         ip_log("reap stale helper: kill -%d %s pid=%d", sig, name, pid);
         kill(pid, sig);
@@ -2071,7 +2076,7 @@ static BOOL showcase_on_taurine(void) {
 }
 #endif
 
-static void reap_stale_helpers(pid_t preservedPid) {
+static void reap_stale_helpers(void) {
     const char *names[] = {
         "carplay_services",
         "carplay_bt",
@@ -2081,12 +2086,10 @@ static void reap_stale_helpers(pid_t preservedPid) {
         "BTdaemon"
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-        signal_processes_named(names[i], SIGTERM, preservedPid);
+        signal_processes_named(names[i], SIGTERM);
     usleep(700000);
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-        signal_processes_named(names[i], SIGKILL, preservedPid);
-    if (preservedPid <= 0)
-        unlink(BAA_BROKER_PATH);
+        signal_processes_named(names[i], SIGKILL);
     unlink(SOCK_PATH);
 #ifdef SHOWCASE_ROOTLESS
     unlink(BTSTACK_SOCKET);
@@ -3878,10 +3881,8 @@ static BOOL showcase_open_app(NSString *bundleID) {
 @property (nonatomic, assign) ShowcaseState state;
 
 /* Children */
-@property (nonatomic, assign) pid_t btdaemonPid;
 @property (nonatomic, assign) pid_t carplayBtPid;
 @property (nonatomic, assign) pid_t carplayServicesPid;
-@property (nonatomic, assign) pid_t baaBrokerPid;
 
 /* bridge100 tcpdump capture */
 @property (nonatomic, assign) pid_t tcpdumpPid;
@@ -3906,10 +3907,9 @@ static BOOL showcase_open_app(NSString *bundleID) {
 @property (nonatomic, assign) BOOL btStartedEarly;
 @property (nonatomic, strong) dispatch_queue_t videoQueue;
 
-/* BAA preheater and local signing broker */
+/* The CarPlay certificate on this iPad loads */
 @property (nonatomic, assign) BOOL baaReady;
 @property (nonatomic, assign) BOOL baaLoading;
-@property (nonatomic, copy) NSString *baaError;
 
 /* AP polling */
 @property (nonatomic, strong) NSTimer *apPollTimer;
@@ -4043,11 +4043,6 @@ static BOOL showcase_open_app(NSString *bundleID) {
     [self schedulePreviewFromFile];
 #endif
     [self startBAA];
-    /* The first preheat fails when the iPad is offline at launch, for example
-     * before it rejoins Wi-Fi. Retry when the network changes. */
-    int networkToken = 0;
-    notify_register_dispatch("com.apple.system.config.network_change", &networkToken,
-                             dispatch_get_main_queue(), ^(int token) { [self networkChanged]; });
     int ignitionToken = 0;
     notify_register_dispatch(IGNITION_STOP_NOTIFICATION, &ignitionToken,
                              dispatch_get_main_queue(), ^(int token) { [self ignitionStop]; });
@@ -4091,143 +4086,22 @@ static BOOL showcase_open_app(NSString *bundleID) {
     exit(0);
 }
 
-- (void)networkChanged {
-    static CFAbsoluteTime lastRetry = 0;
-    if (self.state != StateIdle || self.baaReady || self.baaLoading || !self.baaError ||
-        CFAbsoluteTimeGetCurrent() - lastRetry < 5) return;
-    lastRetry = CFAbsoluteTimeGetCurrent();
-    ip_log("network changed; retrying CarPlay authentication");
-    [self startBAA];
-}
-
-/* Reaping stale helpers sleeps, so the broker starts off the main thread and
- * the first frame draws at once. Try Again comes here too when the broker
- * exited after a failed preheat. */
+/* Checks the CarPlay certificate before anything starts. Reaping stale helpers
+ * sleeps, so it all runs off the main thread and the first frame draws at once. */
 - (void)startBAA {
     if (self.baaLoading) return;
     self.baaLoading = YES;
-    self.baaError = nil;
     [self renderState];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        BOOL started = [self startBAABroker];
+        reap_stale_helpers();
+        NSString *helper = [[[NSBundle mainBundle] bundlePath]
+            stringByAppendingPathComponent:@SVC_HELPER_NAME];
+        char *argv[] = { (char *)SVC_HELPER_NAME, (char *)"--check-identity", NULL };
+        BOOL ready = run_capture([helper UTF8String], argv, LOG_DIR "/identity.log") == 0;
+        ip_log("CarPlay certificate %s", ready ? "ready" : "missing or not usable, see identity.log");
         dispatch_async(dispatch_get_main_queue(), ^{
             self.baaLoading = NO;
-            if (started) {
-                [self preheatBAA];
-                return;
-            }
-            self.baaError = @"The local authentication broker could not start.";
-            ip_log("BAA broker failed to start");
-            [self renderState];
-        });
-    });
-}
-
-/* A broker from an earlier launch still holds a certificate, so a relaunch
- * after iOS ends Showcase in the background needs no internet. It is reused
- * for 12 hours, well inside the certificate's validity. */
-#ifndef LOCAL_PEERPID
-#define LOCAL_PEERPID 0x002
-#endif
-#define BAA_BROKER_REUSE_SECONDS (12 * 3600)
-
-static pid_t reusable_baa_broker(void) {
-    int fd = baa_broker_connect();
-    if (fd < 0) return 0;
-    pid_t pid = 0;
-    socklen_t length = sizeof(pid);
-    if (getsockopt(fd, 0 /* SOL_LOCAL */, LOCAL_PEERPID, &pid, &length) != 0) pid = 0;
-    close(fd);
-    if (pid <= 0) return 0;
-    struct kinfo_proc info;
-    size_t size = sizeof(info);
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
-    if (sysctl(mib, 4, &info, &size, NULL, 0) != 0 || size == 0 ||
-        time(NULL) - info.kp_proc.p_starttime.tv_sec > BAA_BROKER_REUSE_SECONDS) return 0;
-    uint8_t *leaf = NULL, *intermediate = NULL;
-    int leafLength = 0, intermediateLength = 0;
-    int rc = baa_broker_get_certs(&leaf, &leafLength, &intermediate, &intermediateLength);
-    free(leaf);
-    free(intermediate);
-    /* A broker that still holds its certificate may have lost its key. */
-    static const uint8_t probe[] = "Showcase BAA reuse";
-    uint8_t *signature = NULL;
-    int signatureLength = 0;
-    if (rc == 0) rc = baa_broker_sign(probe, (uint32_t)(sizeof(probe) - 1), &signature, &signatureLength);
-    free(signature);
-    return rc == 0 && signatureLength > 0 ? pid : 0;
-}
-
-- (BOOL)startBAABroker {
-    pid_t existing = reusable_baa_broker();
-    if (existing > 0) {
-        reap_stale_helpers(existing);
-        self.baaBrokerPid = existing;
-        ip_log("BAA broker pid=%d from an earlier launch reused", existing);
-        return YES;
-    }
-    reap_stale_helpers(0);
-    NSString *helper = [[[NSBundle mainBundle] bundlePath]
-        stringByAppendingPathComponent:@SVC_HELPER_NAME];
-    char *argv[] = {
-        (char *)SVC_HELPER_NAME,
-        (char *)"--baa-broker",
-        NULL
-    };
-    self.baaBrokerPid = spawn_daemon([helper UTF8String], argv,
-                                     LOG_DIR "/baa_broker.log");
-    if (self.baaBrokerPid <= 0) return NO;
-    ip_log("BAA preheat helper pid=%d", self.baaBrokerPid);
-    return YES;
-}
-
-- (void)preheatBAA {
-    if (self.baaLoading || self.baaReady || self.baaBrokerPid <= 0) return;
-    self.baaLoading = YES;
-    self.baaError = nil;
-    [self renderState];
-    ip_log("BAA preheat started before hotspot");
-
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        int rc = -1;
-        uint8_t *leaf = NULL, *intermediate = NULL;
-        int leafLength = 0, intermediateLength = 0;
-        for (int attempt = 0; attempt < 450; attempt++) {
-            if (!pid_alive(self.baaBrokerPid)) {
-                rc = -1;
-                break;
-            }
-            rc = baa_broker_get_certs(&leaf, &leafLength,
-                                      &intermediate, &intermediateLength);
-            if (rc == 0) break;
-            usleep(100000);
-        }
-        uint8_t *signature = NULL;
-        int signatureLength = 0;
-        static const uint8_t probe[] = "Showcase BAA preheat";
-        if (rc == 0) {
-            rc = baa_broker_sign(probe, (uint32_t)(sizeof(probe) - 1),
-                                 &signature, &signatureLength);
-        }
-        BOOL success = rc == 0 && signatureLength > 0;
-        free(leaf);
-        free(intermediate);
-        free(signature);
-        if (success) {
-            ip_log("BAA preheat helper ready: leaf=%d intermediate=%d signature=%d",
-                   leafLength, intermediateLength, signatureLength);
-        } else {
-            ip_log("BAA preheat helper failed rc=%d", rc);
-            /* The next attempt starts a fresh broker. */
-            kill_pid(self.baaBrokerPid);
-            self.baaBrokerPid = 0;
-        }
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.baaLoading = NO;
-            self.baaReady = success;
-            self.baaError = success ? nil :
-                @"Unable to prepare CarPlay authentication. Check the internet connection.";
+            self.baaReady = ready;
             [self renderState];
             [self startAutomaticallyIfRequested];
         });
@@ -4299,7 +4173,6 @@ static pid_t reusable_baa_broker(void) {
     [self endAWDLSuppression];
     showcase_release_other_wifi("app terminating");
     [self stopNetworkDumpCaptureWithReason:@"app terminating"];
-    /* The BAA broker stays up so the next launch can reuse its certificate. */
 }
 
 - (void)holdKeepAwake:(NSArray<NSNumber *> *)reasons {
@@ -4764,8 +4637,8 @@ static pid_t reusable_baa_broker(void) {
                 self.primaryButton.enabled = NO;
                 self.primaryButton.alpha = 0.55;
             } else if (!self.baaReady) {
-                headline = L(@"Connect to the Internet");
-                hint = L(@"Showcase needs the internet once to get ready.");
+                headline = L(@"CarPlay certificate missing");
+                hint = L(@"Put certificate.p7b and identity.pk8 in /var/mobile/Library/Showcase/mfi, then try again.");
                 primary = L(@"Try Again");
             } else {
                 headline = phoneName
@@ -5077,11 +4950,7 @@ static pid_t reusable_baa_broker(void) {
     /* Should never be reachable when AP not ready (button is disabled) — defensive */
     if (![self.cars apReady]) { [self showWifiSetup]; return; }
     if (self.cars.cars.count == 0) return;
-    if (!self.baaReady) {
-        if (self.baaBrokerPid > 0 && pid_alive(self.baaBrokerPid)) [self preheatBAA];
-        else [self startBAA];
-        return;
-    }
+    if (!self.baaReady) { [self startBAA]; return; }
     [self startFlow];
 }
 
@@ -5347,7 +5216,7 @@ static pid_t reusable_baa_broker(void) {
     self.helpersLoggedThisRun = self.diagnosticsEnabled;
     unlink(BT_READY_PATH);
 
-    reap_stale_helpers(self.baaBrokerPid);
+    reap_stale_helpers();
 
     const char *launchctl = launchctl_path();
     if (!launchctl) {
@@ -5413,7 +5282,6 @@ static pid_t reusable_baa_broker(void) {
                              unsupported:NO];
         return;
     }
-    self.btdaemonPid = 0;
 #endif
 
     /* 3. Spawn carplay_bt with car name + global AP creds */
@@ -5510,7 +5378,7 @@ static pid_t reusable_baa_broker(void) {
     char *startBTstackArgv[] = { (char*)"launchctl", (char*)"start",
                                  (char*)"ch.ringwald.BTstack", NULL };
     run_blocking(launchctl, unloadBTstackArgv);
-    signal_processes_named("BTdaemon", SIGKILL, 0);
+    signal_processes_named("BTdaemon", SIGKILL);
     unlink(BTSTACK_SOCKET);
     if (run_blocking(launchctl, loadBTstackArgv) != 0) {
         [self failBluetoothWithReason:
@@ -5534,7 +5402,6 @@ static pid_t reusable_baa_broker(void) {
         return NO;
     }
     ip_log("[BT] BTdaemon running before system Bluetooth stops");
-    self.btdaemonPid = 0;
     return YES;
 }
 
@@ -5550,8 +5417,8 @@ static pid_t reusable_baa_broker(void) {
     rc = run_blocking(launchctl, unloadBlueToolArgv);
     if (rc != 0) ip_log("  WARNING: BlueTool unload returned %d", rc);
     /* An unload can stay in progress; make sure the UART is free. */
-    signal_processes_named("bluetoothd", SIGKILL, 0);
-    signal_processes_named("BlueTool", SIGKILL, 0);
+    signal_processes_named("bluetoothd", SIGKILL);
+    signal_processes_named("BlueTool", SIGKILL);
     sleep(2);
 }
 #endif
@@ -5758,7 +5625,6 @@ static pid_t reusable_baa_broker(void) {
 
         kill_pid(self.carplayServicesPid); self.carplayServicesPid = 0;
         kill_pid(self.carplayBtPid);       self.carplayBtPid = 0;
-        self.btdaemonPid = 0;
         self.bluetoothHandedOff = NO;
 
         const char *launchctl = launchctl_path();
@@ -6318,7 +6184,8 @@ static NSString *hotspot_name(void) {
     NSString *logsDir = [dir stringByAppendingPathComponent:@"logs"];
     [fm createDirectoryAtPath:logsDir withIntermediateDirectories:YES attributes:nil error:nil];
     for (NSString *name in files) {
-        if (![name hasSuffix:@".log"]) continue;
+        /* .log.prev and older hold the run that failed */
+        if ([name rangeOfString:@".log"].location == NSNotFound) continue;
         [self copyPath:[@LOG_DIR stringByAppendingPathComponent:name]
       toDiagnosticsDir:logsDir
                   name:name];
@@ -6439,7 +6306,8 @@ static NSString *hotspot_name(void) {
         run_capture(ifconfigPath, argv, [[commandsDir stringByAppendingPathComponent:@"ifconfig-a.txt"] UTF8String]);
     }
     if (psPath) {
-        char *argv[] = { (char*)"ps", (char*)"aux", NULL };
+        /* c: names only, since carplay_bt's arguments hold the Wi-Fi password */
+        char *argv[] = { (char*)"ps", (char*)"auxc", NULL };
         run_capture(psPath, argv, [[commandsDir stringByAppendingPathComponent:@"ps-aux.txt"] UTF8String]);
     }
     if (dpkgPath) {
@@ -6565,7 +6433,7 @@ static bool read_exact(int fd, uint8_t *buf, size_t len) {
     bool decodeOnlyCatchupActive = false;
     uint64_t lastTimelineLogNanos = 0;
 
-    while (1) {
+    while (1) @autoreleasepool {
         uint8_t hdr[5];
         if (!read_exact(fd, hdr, 5)) break;
         uint32_t len = hdr[0] | (hdr[1]<<8) | (hdr[2]<<16) | (hdr[3]<<24);

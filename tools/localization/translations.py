@@ -42,11 +42,11 @@ T = {
     'Set Up Wi-Fi': ('Configurer le Wi-Fi', 'Configurar Wi-Fi', '设置 Wi-Fi', 'Wi-Fiを設定'),
     'Preparing': ('Préparation', 'Preparando', '正在准备', '準備中'),
     'Preparing…': ('Préparation…', 'Preparando…', '正在准备…', '準備中…'),
-    'Connect to the Internet': (
-        'Connectez-vous à Internet',
-        'Conéctate a Internet',
-        '请连接互联网',
-        'インターネットに接続してください'),
+    'CarPlay certificate missing': (
+        'Certificat CarPlay manquant',
+        'Falta el certificado de CarPlay',
+        '缺少 CarPlay 证书',
+        'CarPlay証明書がありません'),
     'Try Again': ('Réessayer', 'Reintentar', '重试', 'もう一度試す'),
     'Wireless CarPlay': ('CarPlay sans fil', 'CarPlay inalámbrico', '无线 CarPlay', 'ワイヤレスCarPlay'),
     'Start CarPlay': ('Démarrer CarPlay', 'Iniciar CarPlay', '启动 CarPlay', 'CarPlayを開始'),
@@ -314,11 +314,11 @@ T = {
         'Vehículos, punto de acceso, sonido y pantalla',
         '车辆、热点、声音和显示',
         '車、ホットスポット、サウンド、ディスプレイ'),
-    'Showcase needs the internet once to get ready.': (
-        'Showcase a besoin d’Internet une fois pour se préparer.',
-        'Showcase necesita Internet una vez para prepararse.',
-        'Showcase 需要联网一次来完成准备。',
-        'Showcaseの準備には一度インターネット接続が必要です。'),
+    'Put certificate.p7b and identity.pk8 in /var/mobile/Library/Showcase/mfi, then try again.': (
+        'Placez certificate.p7b et identity.pk8 dans /var/mobile/Library/Showcase/mfi, puis réessayez.',
+        'Pon certificate.p7b e identity.pk8 en /var/mobile/Library/Showcase/mfi y vuelve a intentarlo.',
+        '请将 certificate.p7b 和 identity.pk8 放入 /var/mobile/Library/Showcase/mfi，然后重试。',
+        'certificate.p7bとidentity.pk8を/var/mobile/Library/Showcase/mfiに入れて、もう一度試してください。'),
     'Ready for %@': ('Prêt pour %@', 'Listo para %@', '已准备好连接 %@', '%@の準備ができました'),
     'Ready when you are': ('Prêt quand vous l’êtes', 'Listo cuando quieras', '随时可以开始', 'いつでも開始できます'),
     'Shows up as %@ in CarPlay on your iPhone.': (

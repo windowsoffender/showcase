@@ -455,10 +455,6 @@ typedef struct {
     int proof_mode;  /* 1=minimal-S KDF, 2=padded-S KDF */
 } srp_verifier_t;
 
-static void srp_init_random(void) {
-    /* SecRandomCopyBytes is ready without application-managed seeding. */
-}
-
 /* Create salt + verifier from username/password */
 static int srp_create_salt_verifier(const char *username,
                                      const unsigned char *password, int pw_len,
@@ -470,7 +466,6 @@ static int srp_create_salt_verifier(const char *username,
     int ret = -1;
 
     if (!s || !v || !ctx || !ng) goto done;
-    srp_init_random();
 
     BN_rand(s, SRP_SALT_BYTES * 8, -1, 0);
     x = calculate_x(s, username, password, pw_len);
@@ -589,7 +584,7 @@ static srp_verifier_t *srp_verifier_new(const char *username,
     ver = calloc(1, sizeof(srp_verifier_t));
     if (!ver) goto done;
 
-    ver->ng = ng_new();
+    ver->ng = ng;
     int ulen = strlen(username) + 1;
     ver->username = malloc(ulen);
     if (!ver->username) { free(ver); ver = NULL; goto done; }
@@ -606,7 +601,6 @@ static srp_verifier_t *srp_verifier_new(const char *username,
      * The verifier chooses the matching mode only after comparing M3. */
     if (hash_session_key(S, ver->session_key) != SRP_SKEY_LEN ||
         hash_session_key_padded(S, len_N, ver->session_key_padded) != SRP_SKEY_LEN) {
-        ng_free(ver->ng);
         free(ver->username);
         free(ver);
         ver = NULL;
@@ -976,12 +970,6 @@ int pair_derive_control_keys(pair_ctx_t *ctx, uint8_t readKey[32], uint8_t write
                 (const unsigned char *)"Control-Salt", 12,
                 (const unsigned char *)"Control-Read-Encryption-Key", 27,
                 writeKey, 32);
-
-    printf("[PAIR] Control read  key: ");
-    for (int i = 0; i < 32; i++) printf("%02x", readKey[i]);
-    printf("\n[PAIR] Control write key: ");
-    for (int i = 0; i < 32; i++) printf("%02x", writeKey[i]);
-    printf("\n");
     return 0;
 }
 
@@ -1003,12 +991,6 @@ int pair_derive_event_keys(pair_ctx_t *ctx, uint8_t readKey[32], uint8_t writeKe
                 (const unsigned char *)"Events-Salt", 11,
                 (const unsigned char *)"Events-Write-Encryption-Key", 27,
                 writeKey, 32);
-
-    printf("[PAIR] Event read  key: ");
-    for (int i = 0; i < 32; i++) printf("%02x", readKey[i]);
-    printf("\n[PAIR] Event write key: ");
-    for (int i = 0; i < 32; i++) printf("%02x", writeKey[i]);
-    printf("\n");
     return 0;
 }
 
@@ -1029,9 +1011,6 @@ int pair_derive_stream_key(pair_ctx_t *ctx, uint64_t streamConnectionID,
                 (const unsigned char *)saltBuf, saltLen,
                 (const unsigned char *)info, strlen(info),
                 outKey, 32);
-    printf("[PAIR] Stream key (connID=%llu): ", (unsigned long long)streamConnectionID);
-    for (int i = 0; i < 32; i++) printf("%02x", outKey[i]);
-    printf("\n");
     return 0;
 }
 
@@ -1082,7 +1061,6 @@ static uint8_t *handle_setup_m1(pair_ctx_t *ctx, const tlv_t *in, size_t *out_le
     ctx->srp_verifier_len = vlen;
 
     /* Generate random server private ephemeral key (b) */
-    srp_init_random();
     if (SecRandomCopyBytes(kSecRandomDefault, sizeof(ctx->srp_b),
                            ctx->srp_b) != errSecSuccess) {
         printf("[PAIR] ERROR: secure random generation failed\n");

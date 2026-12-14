@@ -2,8 +2,8 @@
 
 > Not used anymore. On iOS 8 the iPad now joins the car's Wi-Fi router instead
 > of running its own AP, and `hotspot_ios8.c`, `hotspot_ios8.h` and
-> `dhcpd_mini.c` are gone from `source/`. They're still in git history
-> (last in 33c26fa). Kept for the history and the driver findings.
+> `dhcpd_mini.c` are gone from `source/`, and so is `tools/ap-probe/`. They're
+> still in git history (the code last in 33c26fa, the probes in 409c0f1). Kept for the history and the driver findings.
 
 How the iPad mini 1 (`iPad2,5`, armv7, iOS 8.4.1, Wi-Fi-only) is made to run a
 CarPlay access point without the stock Personal Hotspot stack.

@@ -21,8 +21,8 @@
 "Set Up Wi-Fi" = "设置 Wi-Fi";
 "Preparing" = "正在准备";
 "Preparing…" = "正在准备…";
-"Connect to the Internet" = "请连接互联网";
-"Showcase needs the internet once to get ready." = "Showcase 需要联网一次来完成准备。";
+"CarPlay certificate missing" = "缺少 CarPlay 证书";
+"Put certificate.p7b and identity.pk8 in /var/mobile/Library/Showcase/mfi, then try again." = "请将 certificate.p7b 和 identity.pk8 放入 /var/mobile/Library/Showcase/mfi，然后重试。";
 "Try Again" = "重试";
 "Ready for %@" = "已准备好连接 %@";
 "Ready when you are" = "随时可以开始";

@@ -1,7 +1,7 @@
 /*
  * carplay_services.m - Wireless CarPlay protocol service for Showcase
  *
- * Provides mDNS, AirPlay RTSP, pairing, BAA authentication, timing, video,
+ * Provides mDNS, AirPlay RTSP, pairing, MFi authentication, timing, video,
  * audio, event commands, and HID transport.
  */
 
@@ -25,7 +25,6 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <stdbool.h>
-#include <dlfcn.h>
 #include <CommonCrypto/CommonCrypto.h>
 #include <Security/Security.h>
 #include <sys/un.h>
@@ -40,8 +39,8 @@
 #include "compat.h"
 #include "mfi_local.h"
 #include "carplay_pair.h"
-#include "baa_broker.h"
 #include "vendor/monocypher/monocypher.h"
+#include "vendor/monocypher/monocypher-ed25519.h"
 
 /*
  * Prefix every service log line with a monotonic timestamp.  The line-state
@@ -140,7 +139,7 @@ static uint16_t g_display_width = 800;
 static uint16_t g_display_height = 480;
 static uint16_t g_display_fps = 60;
 static int g_screen_receive_buffer = 176 * 1024;
-static bool g_baa_broker_mode = false;
+static bool g_check_identity = false;
 /* false: leave CarPlay audio on the sender (its speaker or its own car
  * Bluetooth), which is the Showcase default. true: claim MainAudio and play
  * the negotiated buffered/low-latency streams on this receiver. */
@@ -192,8 +191,8 @@ static void parse_args(int argc, char *argv[]) {
             g_keep_peer_awake = true;
         } else if (!strcmp(argv[i], "--icon") && i + 1 < argc) {
             snprintf(g_icon_prefix, sizeof(g_icon_prefix), "%s", argv[++i]);
-        } else if (!strcmp(argv[i], "--baa-broker")) {
-            g_baa_broker_mode = true;
+        } else if (!strcmp(argv[i], "--check-identity")) {
+            g_check_identity = true;
         }
     }
 }
@@ -209,25 +208,7 @@ static void parse_args(int argc, char *argv[]) {
 #define MDNS_REANNOUNCE_SECONDS 300
 #define MDNS_REANNOUNCE_INTERVAL 3
 
-/* Ed25519 keypair — REAL key generated via PyNaCl.
- * pk = 32-byte Ed25519 public key, hex-encoded for TXT record.
- * sk = 32-byte Ed25519 private seed, stored for pair-setup/verify. */
-#define HK_PK "1b15f0ad62c894721c4097651801e62845451a183c8df8af7d6b20430823586f"
 #define HK_PI "29f0a5dc-2c2a-4b3e-9e5d-1a6c85f201a3"   /* UUID format, not MAC */
-
-/* Ed25519 private key seed (32 bytes) — needed for pair-verify signatures */
-static const uint8_t ed25519_sk[32] = {
-    0x95, 0x74, 0xdb, 0x39, 0x5b, 0x64, 0x5e, 0xae,
-    0x89, 0xd1, 0xfa, 0x7d, 0x01, 0xb7, 0xa4, 0x6b,
-    0x20, 0xa4, 0x45, 0x80, 0x19, 0xd7, 0x8e, 0x56,
-    0x69, 0x25, 0xe5, 0x42, 0xed, 0x6a, 0xf3, 0x06
-};
-static const uint8_t ed25519_pk[32] = {
-    0x1b, 0x15, 0xf0, 0xad, 0x62, 0xc8, 0x94, 0x72,
-    0x1c, 0x40, 0x97, 0x65, 0x18, 0x01, 0xe6, 0x28,
-    0x45, 0x45, 0x1a, 0x18, 0x3c, 0x8d, 0xf8, 0xaf,
-    0x7d, 0x6b, 0x20, 0x43, 0x08, 0x23, 0x58, 0x6f
-};
 
 /* Features bitmask — UxPlay base + MFi bit 26 restored for CarPlay:
  * Lower 32 = 0x5E7FFEE6:
@@ -239,13 +220,10 @@ static const uint8_t ed25519_pk[32] = {
  *   Bit 26:    MFi-SAP auth (REQUIRED for CarPlay — iPhone won't connect without it)
  *              TomSignalius has it, wiomoc has it. Auth will need stubbing later.
  *   Bit 27,29-30: other capabilities
- * Upper 32 with HK = 0x61:
+ * Upper 32 = 0x61:
  *   Bit 0: Car (CarPlay capability)
  *   Bit 5: CarPlayControl
  *   Bit 6: HKPairingAndEncrypt
- * Upper 32 without HK = 0x21:
- *   Bit 0: Car
- *   Bit 5: CarPlayControl
  *
  * Bit 26 (0x04000000) = MFi-SAP v1 auth (auth-setup with raw 33-byte format).
  * Bit 22 (0x00400000) = AudioUnencrypted. */
@@ -253,23 +231,61 @@ static const uint8_t ed25519_pk[32] = {
  * Match Apple's CarPlay Simulator advertisement exactly. Codec support is
  * negotiated through /info audioFormats; bit 20 is not an AAC-LC flag.
  */
-#define FEATURES_WITH_HK   "0x4040280,0x61"
-#define FEATURES_NO_HK     "0x4040280,0x21"
-
-/* HK ON — bit 38 (HKPairingAndEncrypt). The newer Apple SDK unconditionally
- * sets this bit. iOS 18 may require it for CarPlay connections.
- * Without it, the iPhone may refuse to connect to port 7000. */
-static bool g_useHK = true;
+#define FEATURES      "0x4040280,0x61"
+#define FEATURES_INT  0x6104040280ULL
 
 /* Global pairing context — initialized in main(), used by pair handlers */
 static pair_ctx_t *g_pair = NULL;
 #define PAIRING_STORE_DIR  "/var/mobile/Library/Showcase"
 #define PAIRING_STORE_PATH PAIRING_STORE_DIR "/paired-controllers.plist"
+#define PAIRING_KEY_PATH   PAIRING_STORE_DIR "/pairing-key"
 #define BT_ID_PATH "/tmp/showcase_bt_id"
+/* Written by carplay_bt and Showcase: the picked iPhone's Bluetooth address,
+ * and one "address<TAB>name" line for every paired one. */
+#define LAST_IPHONE_PATH   PAIRING_STORE_DIR "/last-iphone"
+#define KNOWN_IPHONES_PATH PAIRING_STORE_DIR "/iphones"
+
+/* The Ed25519 key that proves to a paired iPhone that it talks to this iPad. */
+static uint8_t g_pairing_seed[32], g_pairing_pk[32];
+static char g_pairing_pk_hex[65];
+
+/* Made on the first run. An iPad that paired before keys were per iPad keeps
+ * the old shared one, because its iPhones already trust it. Deleting
+ * PAIRING_STORE_PATH gives it a key of its own. */
+static void load_pairing_key(void) {
+    static const uint8_t shared[32] = {
+        0x95, 0x74, 0xdb, 0x39, 0x5b, 0x64, 0x5e, 0xae,
+        0x89, 0xd1, 0xfa, 0x7d, 0x01, 0xb7, 0xa4, 0x6b,
+        0x20, 0xa4, 0x45, 0x80, 0x19, 0xd7, 0x8e, 0x56,
+        0x69, 0x25, 0xe5, 0x42, 0xed, 0x6a, 0xf3, 0x06
+    };
+    int fd = open(PAIRING_KEY_PATH, O_RDONLY);
+    bool loaded = fd >= 0 && read(fd, g_pairing_seed, 32) == 32;
+    if (fd >= 0) close(fd);
+    if (!loaded && (access(PAIRING_STORE_PATH, F_OK) == 0 ||
+                    SecRandomCopyBytes(kSecRandomDefault, 32, g_pairing_seed) != errSecSuccess)) {
+        printf("[PAIR] Using the shared pairing key\n");
+        memcpy(g_pairing_seed, shared, 32);
+    } else if (!loaded) {
+        mkdir(PAIRING_STORE_DIR, 0755);
+        fd = open(PAIRING_KEY_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        bool saved = fd >= 0 && write(fd, g_pairing_seed, 32) == 32;
+        if (fd >= 0) close(fd);
+        printf("[PAIR] New pairing key %s\n",
+               saved ? "saved" : "could not be saved; iPhones pair again next time");
+    }
+    uint8_t seed[32], secret[64];
+    memcpy(seed, g_pairing_seed, 32);       /* key_pair wipes what it is given */
+    crypto_ed25519_key_pair(secret, g_pairing_pk, seed);
+    crypto_wipe(secret, sizeof(secret));
+    for (int i = 0; i < 32; i++)
+        snprintf(g_pairing_pk_hex + i * 2, 3, "%02x", g_pairing_pk[i]);
+}
 
 static bool ensure_pair_context(void) {
     if (g_pair) return true;
-    g_pair = pair_ctx_create(ed25519_sk, ed25519_pk, NULL);
+    load_pairing_key();
+    g_pair = pair_ctx_create(g_pairing_seed, g_pairing_pk, NULL);
     if (!g_pair) return false;
 
     @autoreleasepool {
@@ -344,242 +360,17 @@ static void save_pairing_registry(void) {
     }
 }
 
-/* ═══════════════════════════════════════════════════════════════
- * BAA Certificate (for auth-setup MFi-SAP response)
- *
- * iOS 8 has no DeviceIdentity.framework, so the MFi identity is read from
- * disk: an Apple Accessories leaf certificate (PKCS#7 DER) and its
- * unencrypted PKCS#8 P-256 private key. The signer produces the raw r||s
- * pair the AirPlay and iAP2 MFi-SAP flows expect.
- * ═══════════════════════════════════════════════════════════════ */
-#define MFI_STORE_DIR   "/var/mobile/Library/Showcase/mfi"
-#define MFI_CERT_STORE  MFI_STORE_DIR "/certificate.p7b"
-#define MFI_KEY_STORE   MFI_STORE_DIR "/identity.pk8"
-#define MFI_CERT_BUNDLE "/Applications/Showcase.app/mfi/certificate.p7b"
-#define MFI_KEY_BUNDLE  "/Applications/Showcase.app/mfi/identity.pk8"
+/* The CarPlay certificate and key that answer /auth-setup. iOS 8 can't get
+ * them from Apple, so they are files on this iPad. */
+static mfi_local_t *g_identity = NULL;
 
-static uint8_t   *g_baa_leaf_der = NULL;
-static int        g_baa_leaf_len = 0;
-static uint8_t   *g_baa_inter_der = NULL;
-static int        g_baa_inter_len = 0;
-static bool       g_baa_ready = false;
-static mfi_local_t *g_baa_signer = NULL;
-
-static uint8_t *read_whole_file(const char *path, size_t *length) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return NULL;
-    off_t size = lseek(fd, 0, SEEK_END);
-    if (size <= 0 || size > 65536) { close(fd); return NULL; }
-    lseek(fd, 0, SEEK_SET);
-    uint8_t *buffer = malloc((size_t)size);
-    if (!buffer) { close(fd); return NULL; }
-    size_t done = 0;
-    while (done < (size_t)size) {
-        ssize_t got = read(fd, buffer + done, (size_t)size - done);
-        if (got <= 0) { free(buffer); close(fd); return NULL; }
-        done += (size_t)got;
-    }
-    close(fd);
-    *length = (size_t)size;
-    return buffer;
-}
-
-/* Try the writable store first so the identity can be replaced without
- * reinstalling the app, then the copy shipped inside the bundle. */
-static uint8_t *read_mfi_document(const char *store, const char *bundle,
-                                  size_t *length, const char **used) {
-    uint8_t *data = read_whole_file(store, length);
-    if (data) { if (used) *used = store; return data; }
-    data = read_whole_file(bundle, length);
-    if (data) { if (used) *used = bundle; return data; }
-    return NULL;
-}
-
-static bool load_local_mfi_identity(void) {
-    size_t certLen = 0, keyLen = 0;
-    const char *certPath = NULL, *keyPath = NULL;
-    uint8_t *cert = read_mfi_document(MFI_CERT_STORE, MFI_CERT_BUNDLE,
-                                      &certLen, &certPath);
-    uint8_t *key = read_mfi_document(MFI_KEY_STORE, MFI_KEY_BUNDLE,
-                                     &keyLen, &keyPath);
-    if (!cert || !key) {
-        printf("[BAA] No local MFi identity (cert=%s key=%s)\n",
-               cert ? "ok" : "missing", key ? "ok" : "missing");
-        free(cert);
-        free(key);
-        return false;
-    }
-
-    char why[256] = {0};
-    mfi_local_t *signer = mfi_local_load(cert, certLen, key, keyLen,
-                                         why, sizeof(why));
-    memset(key, 0, keyLen);
-    free(key);
-    if (!signer) {
-        printf("[BAA] Local MFi identity rejected: %s\n", why);
-        free(cert);
-        return false;
-    }
-
-    g_baa_signer = signer;
-    g_baa_leaf_der = cert;          /* PKCS#7 DER, sent to the phone verbatim */
-    g_baa_leaf_len = (int)certLen;
-    g_baa_inter_der = NULL;         /* the offline identity carries no chain */
-    g_baa_inter_len = 0;
-    g_baa_ready = true;
-    printf("[BAA] Local MFi identity loaded: cert=%s (%zu bytes) key=%s\n",
-           certPath, certLen, keyPath);
-    return true;
-}
-
-/* Sign `length` bytes with the local P-256 key. Returns a malloc'd r||s
- * signature (64 bytes) or NULL. */
-static uint8_t *baa_sign(const uint8_t *message, size_t length, int *outLen) {
-    if (!g_baa_signer || !message || length == 0) return NULL;
-    uint8_t signature[MFI_LOCAL_SIGNATURE_BYTES];
-    int produced = mfi_local_sign(g_baa_signer, message, length,
-                                  signature, sizeof(signature));
-    if (produced <= 0) return NULL;
-    uint8_t *copy = malloc((size_t)produced);
-    if (!copy) return NULL;
-    memcpy(copy, signature, (size_t)produced);
-    if (outLen) *outLen = produced;
-    return copy;
-}
-
-static void load_baa_from_broker(void) {
-    printf("[BAA] Loading preheated certificate from Showcase...\n");
-    int rc = -1;
-    for (int attempt = 0; attempt < 30 && rc != 0; attempt++) {
-        rc = baa_broker_get_certs(&g_baa_leaf_der, &g_baa_leaf_len,
-                                  &g_baa_inter_der, &g_baa_inter_len);
-        if (rc != 0) usleep(100000);
-    }
-    if (rc == 0) {
-        g_baa_ready = true;
-        printf("[BAA] Leaf=%d Inter=%d — preheated and ready\n",
-               g_baa_leaf_len, g_baa_inter_len);
-    } else {
-        printf("[BAA] Could not retrieve preheated certificate (rc=%d)\n", rc);
-    }
-}
-
-static void baa_broker_handle_client(int client) {
-    uint8_t header[BAA_BROKER_HEADER_SIZE];
-    if (!baa_read_exact(client, header, sizeof(header)) ||
-        memcmp(header, BAA_BROKER_MAGIC, 4) != 0) return;
-    uint8_t opcode = header[4];
-    uint32_t requestLength = baa_read_le32(header + 8);
-    if (requestLength > BAA_BROKER_MAX_PAYLOAD) return;
-
-    uint8_t *request = NULL;
-    if (requestLength > 0) {
-        request = malloc(requestLength);
-        if (!request || !baa_read_exact(client, request, requestLength)) {
-            free(request);
-            return;
-        }
-    }
-
-    uint8_t status = BAA_STATUS_BAD_REQUEST;
-    uint8_t *response = NULL;
-    uint32_t responseLength = 0;
-    if (!g_baa_ready || !g_baa_signer) {
-        status = BAA_STATUS_NOT_READY;
-    } else if (opcode == BAA_OP_GET_CERTS && requestLength == 0) {
-        responseLength = 8U + (uint32_t)g_baa_leaf_len +
-                         (uint32_t)g_baa_inter_len;
-        response = malloc(responseLength);
-        if (response) {
-            baa_write_le32(response, (uint32_t)g_baa_leaf_len);
-            baa_write_le32(response + 4, (uint32_t)g_baa_inter_len);
-            memcpy(response + 8, g_baa_leaf_der, g_baa_leaf_len);
-            if (g_baa_inter_len > 0)
-                memcpy(response + 8 + g_baa_leaf_len,
-                       g_baa_inter_der, g_baa_inter_len);
-            status = BAA_STATUS_OK;
-        }
-    } else if (opcode == BAA_OP_SIGN &&
-               requestLength > 0 && requestLength <= 4096) {
-        int produced = 0;
-        response = baa_sign(request, requestLength, &produced);
-        if (response && produced > 0) {
-            responseLength = (uint32_t)produced;
-            status = BAA_STATUS_OK;
-        } else {
-            free(response);
-            response = NULL;
-            status = BAA_STATUS_SIGN_FAILED;
-            printf("[BAA] Broker sign failed\n");
-        }
-    }
-    free(request);
-
-    baa_make_header(header, opcode, status, responseLength);
-    baa_write_exact(client, header, sizeof(header));
-    if (responseLength > 0)
-        baa_write_exact(client, response, responseLength);
-    free(response);
-}
-
-/* The identity is a local file, so there is no token daemon that can drop the
- * key. Sign a probe anyway: it catches a corrupted key before a live session
- * needs it, and a broker that cannot sign exits so Showcase restarts one. */
-static bool baa_broker_key_usable(void) {
-    static const uint8_t probe[] = "Showcase BAA keepalive";
-    uint8_t signature[MFI_LOCAL_SIGNATURE_BYTES];
-    return mfi_local_sign(g_baa_signer, probe, 32, signature,
-                          sizeof(signature)) > 0;
-}
-
-static int run_baa_broker(void) {
-    if (!load_local_mfi_identity()) return 1;
-
-    unlink(BAA_BROKER_PATH);
-    int server = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (server < 0) return 1;
-    struct sockaddr_un address;
-    memset(&address, 0, sizeof(address));
-    address.sun_family = AF_UNIX;
-    strncpy(address.sun_path, BAA_BROKER_PATH,
-            sizeof(address.sun_path) - 1);
-    if (bind(server, (struct sockaddr *)&address, sizeof(address)) < 0 ||
-        listen(server, 4) < 0) {
-        printf("[BAA] Broker socket failed: %s\n", strerror(errno));
-        close(server);
-        return 1;
-    }
-    chmod(BAA_BROKER_PATH, 0600);
-    printf("[BAA] Broker ready on %s\n", BAA_BROKER_PATH);
-
-    while (1) {
-        fd_set ready;
-        FD_ZERO(&ready);
-        FD_SET(server, &ready);
-        struct timeval wait = { .tv_sec = 30, .tv_usec = 0 };
-        int count = select(server + 1, &ready, NULL, NULL, &wait);
-        if (count < 0 && errno == EINTR) continue;
-        if (count < 0) break;
-        if (count == 0) {
-            bool usable;
-            @autoreleasepool { usable = baa_broker_key_usable(); }
-            if (!usable) break;
-            continue;
-        }
-        int client = accept(server, NULL, NULL);
-        if (client < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        @autoreleasepool {
-            baa_broker_handle_client(client);
-        }
-        close(client);
-    }
-    close(server);
-    unlink(BAA_BROKER_PATH);
-    printf("[BAA] Broker exiting\n");
-    return 0;
+static bool load_identity(void) {
+    if (g_identity) return true;
+    char why[256] = "";
+    g_identity = mfi_local_load_installed(why, sizeof(why));
+    printf("[MFI] %s%s\n", g_identity ? "CarPlay certificate loaded"
+                                      : "No usable CarPlay certificate: ", why);
+    return g_identity != NULL;
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -599,10 +390,11 @@ typedef struct {
     uint8_t writeKey[32];
     uint64_t readNonce;
     uint64_t writeNonce;
-    bool active;
+    volatile bool active;
 } encrypted_ctx_t;
 
 static encrypted_ctx_t g_enc = {0};
+static int g_enc_sock = -1;    /* the connection that logged in; g_enc is its alone */
 static encrypted_ctx_t g_event_enc = {0};
 static dispatch_semaphore_t g_event_send_lock = NULL;
 static bool process_event_command_frame(const uint8_t *bytes, size_t length);
@@ -819,7 +611,7 @@ static bool parse_http(const uint8_t *buf, size_t len, HTTPReq *r) {
             } else if (nameLen == 12 && strncasecmp(hp, "Content-Type", 12) == 0) {
                 if (valLen < sizeof(r->contentType))
                     memcpy(r->contentType, val, valLen);
-            } else if (nameLen == 12 && strncasecmp(hp, "X-Apple-HKP", 11) == 0 && nameLen >= 11) {
+            } else if (nameLen == 11 && strncasecmp(hp, "X-Apple-HKP", 11) == 0) {
                 if (valLen < sizeof(r->xAppleHKP))
                     memcpy(r->xAppleHKP, val, valLen);
             } else if (nameLen == 10 && strncasecmp(hp, "X-Apple-PD", 10) == 0) {
@@ -841,6 +633,27 @@ static bool parse_http(const uint8_t *buf, size_t len, HTTPReq *r) {
  * HTTP Response Helper
  * ═══════════════════════════════════════════════════════════════ */
 
+static void send_message(int sock, const char *head, size_t headLen,
+                         const uint8_t *body, size_t bodyLen) {
+    if (!body) bodyLen = 0;
+    if (!g_enc.active || sock != g_enc_sock) {
+        send(sock, head, headLen, 0);
+        if (bodyLen > 0) send(sock, body, bodyLen, 0);
+        return;
+    }
+    /* Build one HTTP byte stream, then segment it into Apple's 1 KiB
+     * authenticated transport records. */
+    uint8_t *plain = malloc(headLen + bodyLen);
+    if (!plain) return;
+    memcpy(plain, head, headLen);
+    if (bodyLen > 0) memcpy(plain + headLen, body, bodyLen);
+    printf("[ENC] Encrypting response: %zu bytes (first nonce=%llu)\n",
+           headLen + bodyLen, (unsigned long long)g_enc.writeNonce);
+    if (enc_send_stream(sock, &g_enc, plain, headLen + bodyLen) < 0)
+        printf("[ENC] ERROR: Failed to send encrypted response\n");
+    free(plain);
+}
+
 static void send_response(int sock, const char *proto, int status,
                           const char *statusText, const char *contentType,
                           const uint8_t *body, size_t bodyLen, int cseq) {
@@ -856,33 +669,7 @@ static void send_response(int sock, const char *proto, int status,
         [hdr appendString:@"\r\n"];
 
         const char *h = hdr.UTF8String;
-        size_t hLen = strlen(h);
-
-        if (g_enc.active) {
-            /* Encrypted mode: build one HTTP byte stream, then segment it
-             * into Apple's 1 KiB authenticated transport records. */
-            size_t totalPt = hLen + bodyLen;
-            uint8_t *ptBuf = malloc(totalPt);
-            if (ptBuf) {
-                memcpy(ptBuf, h, hLen);
-                if (body && bodyLen > 0) memcpy(ptBuf + hLen, body, bodyLen);
-                size_t recordCount =
-                    (totalPt + ENCRYPTED_MAX_WRITE_SIZE - 1) /
-                    ENCRYPTED_MAX_WRITE_SIZE;
-                printf("[ENC] Encrypting response: %zu bytes in %zu "
-                       "record(s) (first nonce=%llu)\n",
-                       totalPt, recordCount, g_enc.writeNonce);
-                if (enc_send_stream(sock, &g_enc, ptBuf, totalPt) < 0) {
-                    printf("[ENC] ERROR: Failed to send encrypted response\n");
-                }
-                free(ptBuf);
-            }
-        } else {
-            /* Plaintext mode */
-            send(sock, h, hLen, 0);
-            if (body && bodyLen > 0)
-                send(sock, body, bodyLen, 0);
-        }
+        send_message(sock, h, strlen(h), body, bodyLen);
     }
 }
 
@@ -890,6 +677,17 @@ static void send_ok(int sock, const HTTPReq *r) {
     bool rtsp = (strncmp(r->protocol, "RTSP", 4) == 0);
     send_response(sock, rtsp ? "RTSP/1.0" : "HTTP/1.1",
                   200, "OK", NULL, NULL, 0, r->cseq);
+}
+
+/* The request's plist body, or nil when it isn't a dictionary. */
+static NSDictionary *plist_body(const HTTPReq *r) {
+    if (!r->body || r->bodyLen == 0) return nil;
+    NSData *data = [NSData dataWithBytesNoCopy:(void *)r->body
+                                        length:r->bodyLen
+                                  freeWhenDone:NO];
+    id object = [NSPropertyListSerialization
+        propertyListWithData:data options:0 format:NULL error:NULL];
+    return [object isKindOfClass:[NSDictionary class]] ? object : nil;
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -922,18 +720,6 @@ static void dump_tlv8(const uint8_t *data, size_t len) {
  * Endpoint: GET /info
  * ═══════════════════════════════════════════════════════════════ */
 
-static NSData *hex_to_data(const char *hex) {
-    size_t len = strlen(hex) / 2;
-    NSMutableData *d = [NSMutableData dataWithLength:len];
-    uint8_t *bytes = d.mutableBytes;
-    for (size_t i = 0; i < len; i++) {
-        unsigned int val;
-        sscanf(hex + i * 2, "%2x", &val);
-        bytes[i] = (uint8_t)val;
-    }
-    return d;
-}
-
 static void handle_info(int sock, const HTTPReq *r) {
     @autoreleasepool {
         printf("[AP] -> GET /info (CSeq=%d, proto=%s)\n", r->cseq, r->protocol);
@@ -941,12 +727,10 @@ static void handle_info(int sock, const HTTPReq *r) {
         bool rtsp = (strncmp(r->protocol, "RTSP", 4) == 0);
         const char *proto = rtsp ? "RTSP/1.0" : "HTTP/1.1";
 
-        uint64_t features = g_useHK ? 0x6104040280ULL : 0x2104040280ULL;
-
         NSMutableDictionary *info = [NSMutableDictionary dictionary];
         info[@"deviceID"] = @DEVICE_ID;
         info[@"macAddress"] = @DEVICE_ID;
-        info[@"features"] = @(features);
+        info[@"features"] = @(FEATURES_INT);
         info[@"model"] = @MODEL_NAME;
         info[@"name"] = [NSString stringWithUTF8String:g_instance_name];
         info[@"manufacturer"] = @"iPadPlay";
@@ -972,7 +756,7 @@ static void handle_info(int sock, const HTTPReq *r) {
         info[@"keepAliveLowPower"] = @YES;
         info[@"keepAliveSendStatsAsBody"] = @YES;
         info[@"pi"] = @HK_PI;
-        info[@"pk"] = hex_to_data(HK_PK);
+        info[@"pk"] = [NSData dataWithBytes:g_pairing_pk length:32];
 
         info[@"firmwareRevision"] = @"1.0.0";
         info[@"hardwareRevision"] = @"1.0";
@@ -1428,6 +1212,7 @@ static void handle_pair_verify(int sock, const HTTPReq *r) {
         if (pair_derive_control_keys(g_pair, g_enc.readKey, g_enc.writeKey) == 0) {
             g_enc.readNonce = 0;
             g_enc.writeNonce = 0;
+            g_enc_sock = sock;
             g_enc.active = true;
             printf("[AP] *** Encrypted transport layer ACTIVE ***\n");
         }
@@ -1502,46 +1287,20 @@ static void handle_auth_setup(int sock, const HTTPReq *r) {
     } else {
         /* Try binary plist */
         @autoreleasepool {
-            NSData *d = [NSData dataWithBytesNoCopy:(void *)r->body
-                                             length:r->bodyLen
-                                       freeWhenDone:NO];
-            id obj = [NSPropertyListSerialization
-                propertyListWithData:d options:0 format:NULL error:NULL];
-            if (obj) {
-                printf("[AP] auth-setup plist: %s\n", [[obj description] UTF8String]);
+            NSDictionary *dict = plist_body(r);
+            if (dict) {
+                printf("[AP] auth-setup plist: %s\n", dict.description.UTF8String);
                 isPlist = true;
 
-                /* Extract public key — try known keys */
-                NSData *pkData = nil;
-                if ([obj isKindOfClass:[NSDictionary class]]) {
-                    NSDictionary *dict = (NSDictionary *)obj;
-                    pkData = dict[@"pk"] ?: dict[@"publicKey"] ?: dict[@"epk"];
-                    if (!pkData) {
-                        /* Dump all keys for analysis */
-                        for (NSString *key in dict) {
-                            id val = dict[key];
-                            if ([val isKindOfClass:[NSData class]]) {
-                                NSData *dv = (NSData *)val;
-                                printf("[AP] auth-setup key '%s': %zu bytes:", [key UTF8String], dv.length);
-                                const uint8_t *b = (const uint8_t *)dv.bytes;
-                                for (size_t i = 0; i < dv.length && i < 64; i++) printf(" %02x", b[i]);
-                                if (dv.length > 64) printf(" ...");
-                                printf("\n");
-                                if (dv.length == 32 && !pkData) pkData = dv;
-                            } else if ([val isKindOfClass:[NSNumber class]]) {
-                                printf("[AP] auth-setup key '%s': %s\n",
-                                       [key UTF8String], [[val description] UTF8String]);
-                            } else if ([val isKindOfClass:[NSString class]]) {
-                                printf("[AP] auth-setup key '%s': %s\n",
-                                       [key UTF8String], [val UTF8String]);
-                            }
-                        }
-                    }
-                    if (pkData && pkData.length == 32) {
-                        memcpy(peerPKBuf, pkData.bytes, 32);
-                        peerPK = peerPKBuf;
-                        version = 1;
-                    }
+                /* Extract public key — try known keys, then any 32 bytes */
+                NSData *pkData = dict[@"pk"] ?: dict[@"publicKey"] ?: dict[@"epk"];
+                for (id value in dict.allValues)
+                    if (!pkData && [value isKindOfClass:[NSData class]] &&
+                        [value length] == 32) pkData = value;
+                if ([pkData isKindOfClass:[NSData class]] && pkData.length == 32) {
+                    memcpy(peerPKBuf, pkData.bytes, 32);
+                    peerPK = peerPKBuf;
+                    version = 1;
                 }
             } else {
                 printf("[AP] auth-setup: not a plist, hex (%zu):", r->bodyLen);
@@ -1570,12 +1329,7 @@ static void handle_auth_setup(int sock, const HTTPReq *r) {
     for (int i = 0; i < 32; i++) printf(" %02x", peerPK[i]);
     printf("\n");
 
-    if (!g_baa_ready) {
-        printf("[AP] auth-setup: BAA not ready, attempting issuance...\n");
-        load_baa_from_broker();
-    }
-    if (!g_baa_ready) {
-        printf("[AP] auth-setup: BAA certificate unavailable\n");
+    if (!load_identity()) {
         send_response(sock, proto, 403, "Forbidden", NULL, NULL, 0, r->cseq);
         return;
     }
@@ -1629,146 +1383,53 @@ static void handle_auth_setup(int sock, const HTTPReq *r) {
         uint8_t digestData[CC_SHA256_DIGEST_LENGTH];
         CC_SHA256(transcript, sizeof(transcript), digestData);
 
-        uint8_t *sigBytesOwned = NULL;
-        int sigLength = 0;
-        int signRC = baa_broker_sign(digestData, sizeof(digestData),
-                                     &sigBytesOwned, &sigLength);
-        if (signRC != 0) {
-            printf("[AP] auth-setup: BAA broker sign FAILED: %d\n", signRC);
+        uint8_t signature[MFI_LOCAL_SIGNATURE_BYTES], encSig[MFI_LOCAL_SIGNATURE_BYTES];
+        if (mfi_local_sign(g_identity, digestData, sizeof(digestData),
+                           signature, sizeof(signature)) <= 0) {
+            printf("[AP] auth-setup: signing FAILED\n");
             send_response(sock, proto, 403, "Forbidden", NULL, NULL, 0, r->cseq);
             return;
         }
 
-        const uint8_t *sigBytes = sigBytesOwned;
-        size_t sigLen = (size_t)sigLength;
-        printf("[AP] auth-setup: ECDSA signature: %zu bytes\n", sigLen);
-
         /* Encrypt signature with AES-128-CTR */
-        uint8_t *encSig = malloc(sigLen);
         size_t encLen = 0;
         CCCryptorRef cryptor;
         CCCryptorCreateWithMode(kCCEncrypt, kCCModeCTR, kCCAlgorithmAES128,
                                 ccNoPadding, aesIV, aesKey, 16,
                                 NULL, 0, 0, kCCModeOptionCTR_BE, &cryptor);
-        CCCryptorUpdate(cryptor, sigBytes, sigLen, encSig, sigLen, &encLen);
+        CCCryptorUpdate(cryptor, signature, sizeof(signature),
+                        encSig, sizeof(encSig), &encLen);
         CCCryptorRelease(cryptor);
-        free(sigBytesOwned);
 
-        printf("[AP] auth-setup: encrypted sig: %zu bytes\n", encLen);
-
-        /* ── Build OPACK blob for intermediate cert: {"baIC": inter_der} ──
-         *
-         * OPACK encoding (from pyatv/Apple CoreUtils):
-         *   0xE1             = dict with 1 entry
-         *   0x44             = string of length 4 (0x40 + 4)
-         *   "baIC"           = 62 61 49 43
-         *   0x92 LL LL       = bytes with 2-byte LE length (for 256-65535)
-         *   [data...]        = intermediate cert DER
-         *
-         * For certs <= 255 bytes, use 0x91 + 1-byte LE length instead.
-         * For certs <= 32 bytes, use 0x70+len inline (unlikely for certs).
-         */
-        size_t opackHdrLen = 0;
-        uint8_t opackHdr[16];
-        opackHdr[0] = 0xE1;             /* dict, 1 entry */
-        opackHdr[1] = 0x44;             /* string len=4 */
-        opackHdr[2] = 'b'; opackHdr[3] = 'a'; opackHdr[4] = 'I'; opackHdr[5] = 'C';
-        if (g_baa_inter_len <= 0) {
-            opackHdrLen = 0;            /* no chain: omit the field entirely */
-        } else if (g_baa_inter_len <= 0x20) {
-            opackHdr[6] = 0x70 + (uint8_t)g_baa_inter_len;
-            opackHdrLen = 7;
-        } else if (g_baa_inter_len <= 0xFF) {
-            opackHdr[6] = 0x91;
-            opackHdr[7] = (uint8_t)(g_baa_inter_len & 0xFF);
-            opackHdrLen = 8;
-        } else if (g_baa_inter_len <= 0xFFFF) {
-            opackHdr[6] = 0x92;
-            opackHdr[7] = (uint8_t)(g_baa_inter_len & 0xFF);        /* LE low */
-            opackHdr[8] = (uint8_t)((g_baa_inter_len >> 8) & 0xFF); /* LE high */
-            opackHdrLen = 9;
-        } else {
-            opackHdr[6] = 0x93;
-            opackHdr[7] = (uint8_t)(g_baa_inter_len & 0xFF);
-            opackHdr[8] = (uint8_t)((g_baa_inter_len >> 8) & 0xFF);
-            opackHdr[9] = (uint8_t)((g_baa_inter_len >> 16) & 0xFF);
-            opackHdr[10] = (uint8_t)((g_baa_inter_len >> 24) & 0xFF);
-            opackHdrLen = 11;
-        }
-        size_t opackBlobLen = opackHdrLen + g_baa_inter_len;
-        uint8_t *opackBlob = NULL;
-        if (opackBlobLen > 0) {
-            opackBlob = malloc(opackBlobLen);
-            memcpy(opackBlob, opackHdr, opackHdrLen);
-            if (g_baa_inter_len > 0)
-                memcpy(opackBlob + opackHdrLen, g_baa_inter_der,
-                       g_baa_inter_len);
-        }
-
-        printf("[AP] auth-setup: OPACK baIC blob: %zu bytes (hdr=%zu + inter=%d)\n",
-               opackBlobLen, opackHdrLen, g_baa_inter_len);
-
-        /* ── Build BAA MFi-SAP M2 response ──
-         *
-         * New layout (from CarPlay Simulator disassembly):
+        /* MFi-SAP M2 response (from CarPlay Simulator disassembly):
          *   server_curve25519_pub[32]
-         *   leaf_len_be[4]
-         *   leaf_der[leaf_len]         ← ONLY leaf, not leaf+intermediate
-         *   enc_sig_len_be[4]
-         *   enc_sig[enc_sig_len]
-         *   baIC_len_be[4]             ← OPACK blob length (only with a chain)
-         *   OPACK({"baIC": inter})[baIC_len]
-         *
-         * A standalone MFi identity has no intermediate, and an empty chain
-         * element makes the phone drop the connection, so the trailing field
-         * is omitted when there is nothing to put in it.
-         */
-        size_t respLen = 32 + 4 + g_baa_leaf_len + 4 + encLen;
-        if (opackBlobLen > 0) respLen += 4 + opackBlobLen;
+         *   leaf_len_be[4]     leaf_der[leaf_len]
+         *   enc_sig_len_be[4]  enc_sig[enc_sig_len]
+         * Apple appends an intermediate certificate here when there is one. A
+         * standalone identity has none, and an empty field makes the phone
+         * drop the connection, so there is no such field. */
+        size_t leafLen = 0;
+        const uint8_t *leaf = mfi_local_certificate(g_identity, &leafLen);
+        size_t respLen = 32 + 4 + leafLen + 4 + encLen;
         uint8_t *resp = malloc(respLen);
         uint8_t *p = resp;
-
-        /* 1) Server Curve25519 public key */
+        uint32_t lengthBE;
         memcpy(p, ourPK, 32); p += 32;
-
-        /* 2) Leaf cert only */
-        p[0] = (g_baa_leaf_len >> 24) & 0xFF;
-        p[1] = (g_baa_leaf_len >> 16) & 0xFF;
-        p[2] = (g_baa_leaf_len >> 8)  & 0xFF;
-        p[3] =  g_baa_leaf_len        & 0xFF;
-        p += 4;
-        memcpy(p, g_baa_leaf_der, g_baa_leaf_len); p += g_baa_leaf_len;
-
-        /* 3) Encrypted ECDSA signature */
-        p[0] = (encLen >> 24) & 0xFF;
-        p[1] = (encLen >> 16) & 0xFF;
-        p[2] = (encLen >> 8)  & 0xFF;
-        p[3] =  encLen        & 0xFF;
-        p += 4;
-        memcpy(p, encSig, encLen); p += encLen;
-
-        /* 4) OPACK {"baIC": intermediate_der}, only when a chain exists */
-        if (opackBlobLen > 0) {
-            uint32_t opackBlobLen32 = (uint32_t)opackBlobLen;
-            p[0] = (opackBlobLen32 >> 24) & 0xFF;
-            p[1] = (opackBlobLen32 >> 16) & 0xFF;
-            p[2] = (opackBlobLen32 >> 8)  & 0xFF;
-            p[3] =  opackBlobLen32        & 0xFF;
-            p += 4;
-            memcpy(p, opackBlob, opackBlobLen); p += opackBlobLen;
-        }
+        lengthBE = htonl((uint32_t)leafLen);
+        memcpy(p, &lengthBE, 4); p += 4;
+        memcpy(p, leaf, leafLen); p += leafLen;
+        lengthBE = htonl((uint32_t)encLen);
+        memcpy(p, &lengthBE, 4); p += 4;
+        memcpy(p, encSig, encLen);
 
         printf("[AP] auth-setup M2 response: %zu bytes "
-               "(pk=32 + leaf=%d + sig=%zu + opack=%zu)\n",
-               respLen, g_baa_leaf_len, encLen, opackBlobLen);
+               "(pk=32 + leaf=%zu + sig=%zu)\n", respLen, leafLen, encLen);
 
         send_response(sock, proto, 200, "OK",
                      "application/octet-stream", resp, respLen, r->cseq);
         app_send_status(STATUS_AUTH_COMPLETE);
 
         free(resp);
-        free(opackBlob);
-        free(encSig);
     }
 }
 
@@ -1792,7 +1453,7 @@ static void handle_options(int sock, const HTTPReq *r) {
         [hdr appendString:@"Content-Length: 0\r\n"];
         [hdr appendString:@"\r\n"];
         const char *h = hdr.UTF8String;
-        send(sock, h, strlen(h), 0);
+        send_message(sock, h, strlen(h), NULL, 0);
     }
 }
 
@@ -2000,145 +1661,47 @@ static void set_event_socket_qos(int fd) {
            tosResult == 0 ? "OK" : "FAIL");
 }
 
-static int bind_udp_port_ipv4(uint16_t *outPort) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return -1;
-    int yes = 1;
+/* Binds fd to any free port, and listens on it when it is TCP. Returns fd, or
+ * closes it and returns -1. */
+static int bind_any_port(int fd, int family, uint16_t *outPort) {
+    int yes = 1, type = 0;
+    socklen_t typeLength = sizeof(type);
+    getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeLength);
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = INADDR_ANY;
-    sa.sin_port = 0;
-    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
-    socklen_t sl = sizeof(sa);
-    getsockname(fd, (struct sockaddr *)&sa, &sl);
-    *outPort = ntohs(sa.sin_port);
-    printf("[NET] bound UDP IPv4 fallback port %u fd=%d\n", *outPort, fd);
+    struct sockaddr_storage local;          /* all zero: any address, any port */
+    memset(&local, 0, sizeof(local));
+    local.ss_family = (sa_family_t)family;
+    socklen_t length = family == AF_INET6 ? sizeof(struct sockaddr_in6)
+                                          : sizeof(struct sockaddr_in);
+    const char *name = type == SOCK_STREAM ? "TCP" : "UDP";
+    if (bind(fd, (struct sockaddr *)&local, length) != 0 ||
+        (type == SOCK_STREAM && listen(fd, 1) != 0) ||
+        getsockname(fd, (struct sockaddr *)&local, &length) != 0) {
+        printf("[NET] WARN: binding a %s %s port failed: %s\n",
+               name, addr_family_name(family), strerror(errno));
+        close(fd);
+        return -1;
+    }
+    *outPort = ntohs(((struct sockaddr_in *)&local)->sin_port);  /* same place in sockaddr_in6 */
+    printf("[NET] bound %s %s port %u fd=%d\n",
+           name, addr_family_name(family), *outPort, fd);
     return fd;
 }
 
-/* Helper: bind a UDP socket to any port and return (fd, port). */
-static int bind_udp_port(uint16_t *outPort) {
-    int savedErrno = 0;
-    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
-    if (fd >= 0) {
-        int no = 0;
-        int yes = 1;
-        if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof(no)) != 0) {
-            savedErrno = errno;
-            printf("[NET] WARN: UDP IPV6_V6ONLY=0 failed errno=%d (%s)\n",
-                   savedErrno, strerror(savedErrno));
-            close(fd);
-            goto udp_fallback;
-        }
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-
-        struct sockaddr_in6 sa6;
-        memset(&sa6, 0, sizeof(sa6));
-        sa6.sin6_family = AF_INET6;
-        sa6.sin6_addr = in6addr_any;
-        sa6.sin6_port = 0;
-        if (bind(fd, (struct sockaddr *)&sa6, sizeof(sa6)) == 0) {
-            socklen_t sl = sizeof(sa6);
-            if (getsockname(fd, (struct sockaddr *)&sa6, &sl) == 0) {
-                *outPort = ntohs(sa6.sin6_port);
-                printf("[NET] bound UDP dual-stack port %u fd=%d\n", *outPort, fd);
-                return fd;
-            }
-            savedErrno = errno;
-            printf("[NET] WARN: dual-stack UDP getsockname failed errno=%d (%s)\n",
-                   savedErrno, strerror(savedErrno));
-        } else {
-            savedErrno = errno;
-            printf("[NET] WARN: dual-stack UDP bind failed errno=%d (%s)\n",
-                   savedErrno, strerror(savedErrno));
-        }
+/* A UDP socket or a listening TCP socket on any port, for IPv6 and IPv4 both,
+ * or IPv4 alone where that doesn't work. */
+static int open_port(int type, uint16_t *outPort) {
+    int no = 0;
+    int fd = socket(AF_INET6, type, 0);
+    if (fd >= 0 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof(no)) != 0) {
         close(fd);
-    } else {
-        savedErrno = errno;
-        printf("[NET] WARN: dual-stack UDP socket failed errno=%d (%s)\n",
-               savedErrno, strerror(savedErrno));
+        fd = -1;
     }
-
-udp_fallback:
-    printf("[NET] WARN: dual-stack UDP bind failed errno=%d (%s), falling back to IPv4\n",
-           savedErrno, strerror(savedErrno));
-    return bind_udp_port_ipv4(outPort);
-}
-
-static int bind_tcp_port_ipv4(uint16_t *outPort) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = INADDR_ANY;
-    sa.sin_port = 0;
-    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(fd); return -1; }
-    listen(fd, 1);
-    socklen_t sl = sizeof(sa);
-    getsockname(fd, (struct sockaddr *)&sa, &sl);
-    *outPort = ntohs(sa.sin_port);
-    printf("[NET] bound TCP IPv4 fallback port %u fd=%d\n", *outPort, fd);
-    return fd;
-}
-
-/* Helper: bind a TCP listen socket to any port and return (fd, port) */
-static int bind_tcp_port(uint16_t *outPort) {
-    int savedErrno = 0;
-    int fd = socket(AF_INET6, SOCK_STREAM, 0);
-    if (fd >= 0) {
-        int no = 0;
-        int yes = 1;
-        if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof(no)) != 0) {
-            savedErrno = errno;
-            printf("[NET] WARN: TCP IPV6_V6ONLY=0 failed errno=%d (%s)\n",
-                   savedErrno, strerror(savedErrno));
-            close(fd);
-            goto tcp_fallback;
-        }
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-
-        struct sockaddr_in6 sa6;
-        memset(&sa6, 0, sizeof(sa6));
-        sa6.sin6_family = AF_INET6;
-        sa6.sin6_addr = in6addr_any;
-        sa6.sin6_port = 0;
-        if (bind(fd, (struct sockaddr *)&sa6, sizeof(sa6)) == 0) {
-            if (listen(fd, 1) == 0) {
-                socklen_t sl = sizeof(sa6);
-                if (getsockname(fd, (struct sockaddr *)&sa6, &sl) == 0) {
-                    *outPort = ntohs(sa6.sin6_port);
-                    printf("[NET] bound TCP dual-stack port %u fd=%d\n", *outPort, fd);
-                    return fd;
-                }
-                savedErrno = errno;
-                printf("[NET] WARN: dual-stack TCP getsockname failed errno=%d (%s)\n",
-                       savedErrno, strerror(savedErrno));
-            } else {
-                savedErrno = errno;
-                printf("[NET] WARN: dual-stack TCP listen failed errno=%d (%s)\n",
-                       savedErrno, strerror(savedErrno));
-            }
-        } else {
-            savedErrno = errno;
-            printf("[NET] WARN: dual-stack TCP bind failed errno=%d (%s)\n",
-                   savedErrno, strerror(savedErrno));
-        }
-        close(fd);
-    } else {
-        savedErrno = errno;
-        printf("[NET] WARN: dual-stack TCP socket failed errno=%d (%s)\n",
-               savedErrno, strerror(savedErrno));
-    }
-
-tcp_fallback:
-    printf("[NET] WARN: dual-stack TCP bind failed errno=%d (%s), falling back to IPv4\n",
-           savedErrno, strerror(savedErrno));
-    return bind_tcp_port_ipv4(outPort);
+    if (fd >= 0) fd = bind_any_port(fd, AF_INET6, outPort);
+    if (fd >= 0) return fd;
+    printf("[NET] WARN: no dual-stack port, falling back to IPv4\n");
+    fd = socket(AF_INET, type, 0);
+    return fd < 0 ? -1 : bind_any_port(fd, AF_INET, outPort);
 }
 
 /*
@@ -2148,7 +1711,7 @@ tcp_fallback:
  * socket on which IP_TOS cannot be applied. It also sets SO_RCVBUF before
  * listen(), so the accepted connection inherits the intended window scale.
  */
-static int bind_screen_tcp_port(uint16_t *outPort, int peerFamily) {
+static int open_screen_port(uint16_t *outPort, int peerFamily) {
     int family = peerFamily == AF_INET6 ? AF_INET6 : AF_INET;
     int fd = socket(family, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0) {
@@ -2158,7 +1721,6 @@ static int bind_screen_tcp_port(uint16_t *outPort, int peerFamily) {
     }
 
     int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 #ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #endif
@@ -2188,46 +1750,7 @@ static int bind_screen_tcp_port(uint16_t *outPort, int peerFamily) {
 
     set_screen_socket_qos(fd, "listener");
 
-    int bindResult = -1;
-    if (family == AF_INET) {
-        struct sockaddr_in address4;
-        memset(&address4, 0, sizeof(address4));
-        address4.sin_family = AF_INET;
-        address4.sin_addr.s_addr = htonl(INADDR_ANY);
-        address4.sin_port = 0;
-        bindResult = bind(fd, (struct sockaddr *)&address4, sizeof(address4));
-    } else {
-        struct sockaddr_in6 address6;
-        memset(&address6, 0, sizeof(address6));
-        address6.sin6_family = AF_INET6;
-        address6.sin6_addr = in6addr_any;
-        address6.sin6_port = 0;
-        bindResult = bind(fd, (struct sockaddr *)&address6, sizeof(address6));
-    }
-    if (bindResult != 0 || listen(fd, 1) != 0) {
-        printf("[NET] ERROR: screen %s bind/listen failed: %s\n",
-               addr_family_name(family), strerror(errno));
-        close(fd);
-        return -1;
-    }
-
-    struct sockaddr_storage local;
-    memset(&local, 0, sizeof(local));
-    socklen_t localLength = sizeof(local);
-    if (getsockname(fd, (struct sockaddr *)&local, &localLength) != 0) {
-        printf("[NET] ERROR: screen getsockname failed: %s\n",
-               strerror(errno));
-        close(fd);
-        return -1;
-    }
-    if (local.ss_family == AF_INET) {
-        *outPort = ntohs(((struct sockaddr_in *)&local)->sin_port);
-    } else {
-        *outPort = ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
-    }
-    printf("[NET] bound screen TCP %s port %u fd=%d\n",
-           addr_family_name(family), *outPort, fd);
-    return fd;
+    return bind_any_port(fd, family, outPort);
 }
 
 static int socket_bound_family(int fd) {
@@ -2323,7 +1846,7 @@ static int   g_event_client_fd = -1;  /* accepted event connection */
 static volatile uint64_t g_last_touch_nanos = 0;
 
 /* Screen stream state */
-static int      g_screen_listen_fd = -1;     /* TCP listen socket for screen data */
+static volatile int g_screen_listen_fd = -1; /* TCP listen socket for screen data */
 static uint16_t g_screen_data_port = 0;
 static uint64_t g_screen_conn_id = 0;        /* streamConnectionID from SETUP Phase 2 */
 static uint8_t  g_screen_key[32] = {0};      /* ChaCha20-Poly1305 decryption key */
@@ -2333,10 +1856,8 @@ static bool     g_screen_key_valid = false;
 static uint16_t g_iphone_timing_port = 0;
 static char     g_iphone_ip[64] = {0};
 static int      g_iphone_family = AF_UNSPEC;
-static int      g_rtsp_sock = -1;  /* current RTSP control socket, for getpeername */
 static volatile int g_timing_sync_count = 0;  /* responses received during negotiation */
 static volatile double g_timing_remote_minus_local = 0.0;
-static volatile double g_timing_best_rtt = DBL_MAX;
 static volatile int32_t g_timing_offset_valid = 0;
 static volatile uint32_t g_timing_maintenance_generation = 0;
 static bool app_send_video_timing(void);
@@ -2443,6 +1964,38 @@ static double ntp_wire_time(const uint8_t bytes[8]) {
            (double)ntohl(fractionNetwork) / 4294967296.0;
 }
 
+/* Offset between the two clocks. The quickest round trip gives the best
+ * offset, but the clocks drift apart by 3-5 ms a minute, so a good old sample
+ * goes stale. A quicker one counts at once; otherwise the best of the last 24
+ * (a minute) replaces it. Returns true when the offset changed. */
+#define TIMING_WINDOW_SAMPLES 24
+static double g_timing_best_rtt = DBL_MAX;
+static double g_timing_window_rtt = DBL_MAX, g_timing_window_offset = 0.0;
+static int g_timing_window_count = 0;
+
+static void timing_reset(void) {
+    g_timing_best_rtt = g_timing_window_rtt = DBL_MAX;
+    g_timing_window_count = 0;
+    g_timing_remote_minus_local = 0.0;
+    g_timing_offset_valid = 0;
+}
+
+static bool timing_sample(double rtt, double remoteMinusLocal) {
+    if (rtt < 0.0 || rtt >= 1.0) return false;
+    if (rtt < g_timing_window_rtt) {
+        g_timing_window_rtt = rtt;
+        g_timing_window_offset = remoteMinusLocal;
+    }
+    if (++g_timing_window_count < TIMING_WINDOW_SAMPLES &&
+        rtt >= g_timing_best_rtt) return false;
+    g_timing_best_rtt = g_timing_window_rtt;
+    g_timing_remote_minus_local = g_timing_window_offset;
+    g_timing_offset_valid = 1;
+    g_timing_window_rtt = DBL_MAX;
+    g_timing_window_count = 0;
+    return true;
+}
+
 static void timing_thread_func(void *ctx) {
     (void)ctx;
     printf("[TIMING] NTP responder started on UDP port %u (fd=%d)\n",
@@ -2529,15 +2082,8 @@ static void timing_thread_func(void *ctx) {
             double rtt = (t4 - t1) - (t3 - t2);
             double remoteMinusLocal =
                 ((t2 - t1) + (t3 - t4)) * 0.5;
-            bool selected = false;
-            if (rtt >= 0.0 && rtt < 1.0 &&
-                rtt < g_timing_best_rtt) {
-                g_timing_best_rtt = rtt;
-                g_timing_remote_minus_local = remoteMinusLocal;
-                g_timing_offset_valid = 1;
-                selected = true;
-                app_send_video_timing();
-            }
+            bool selected = timing_sample(rtt, remoteMinusLocal);
+            if (selected) app_send_video_timing();
             g_timing_sync_count++;
             printf("[TIMING] Received timing RESPONSE (pt=211) from %s:%s "
                    "family=%s sync #%d rtt=%.3fms remote-local=%.3fms "
@@ -4096,18 +3642,40 @@ static void start_touch_reader(int fd) {
     });
 }
 
+/* Waits for the iPhone to open the screen stream. Returns -1 when a newer SETUP
+ * or a TEARDOWN dropped this port first, so a stream the iPhone never opens
+ * doesn't block the next one. */
+static int accept_screen_connection(int listenFd, struct sockaddr_storage *peer,
+                                    socklen_t *peerLen) {
+    while (g_screen_listen_fd == listenFd) {
+        fd_set ready;
+        FD_ZERO(&ready);
+        FD_SET(listenFd, &ready);
+        struct timeval wait = { .tv_sec = 0, .tv_usec = 200000 };
+        int count = select(listenFd + 1, &ready, NULL, NULL, &wait);
+        if (count > 0) return accept(listenFd, (struct sockaddr *)peer, peerLen);
+        if (count < 0 && errno != EINTR) return -1;
+    }
+    errno = ECANCELED;
+    return -1;
+}
+
 static void *screen_thread_func(void *arg) {
     (void)arg;
     int listenFd = g_screen_listen_fd;
+    if (listenFd < 0) {     /* torn down before this thread got to run */
+        __sync_lock_release(&g_screen_thread_running);
+        return NULL;
+    }
     printf("[SCREEN] Waiting for iPhone to connect on port %u (fd=%d)...\n",
            g_screen_data_port, listenFd);
     fflush(stdout);
 
     struct sockaddr_storage peer;
     socklen_t peerLen = sizeof(peer);
-    int clientFd = accept(listenFd, (struct sockaddr *)&peer, &peerLen);
+    int clientFd = accept_screen_connection(listenFd, &peer, &peerLen);
     if (clientFd < 0) {
-        printf("[SCREEN] ERROR: accept failed: %s\n", strerror(errno));
+        printf("[SCREEN] No connection: %s\n", strerror(errno));
         fflush(stdout);
         close(listenFd);
         if (g_screen_listen_fd == listenFd)
@@ -4547,9 +4115,7 @@ static bool timing_negotiate_blocking(void) {
            destDisplay, g_iphone_timing_port);
 
     g_timing_sync_count = 0;
-    g_timing_best_rtt = DBL_MAX;
-    g_timing_remote_minus_local = 0.0;
-    g_timing_offset_valid = 0;
+    timing_reset();
     app_send_video_timing();
 
     /* Send 5 NTP requests with 100ms spacing, then wait for responses */
@@ -4613,23 +4179,16 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
     printf("[AP] -> SETUP %s (CSeq=%d, bodyLen=%zu)\n",
            r->path, r->cseq, r->bodyLen);
 
-    NSDictionary *reqDict = nil;
-    if (r->body && r->bodyLen > 0) {
-        @autoreleasepool {
-            NSData *d = [NSData dataWithBytesNoCopy:(void *)r->body
-                                             length:r->bodyLen
-                                       freeWhenDone:NO];
-            id obj = [NSPropertyListSerialization
-                propertyListWithData:d options:0 format:NULL error:NULL];
-            if ([obj isKindOfClass:[NSDictionary class]]) {
-                reqDict = (NSDictionary *)obj;
-                printf("[AP] SETUP plist: %s\n",
-                       [[obj description] UTF8String]);
-            }
-        }
-    }
-
     @autoreleasepool {
+        NSDictionary *reqDict = plist_body(r);
+        /* "shk" is the key of the music stream; keep it out of the log. */
+        printf("[AP] SETUP plist: %s\n",
+               [[reqDict description]
+                   stringByReplacingOccurrencesOfString:@"shk = [^;]*;"
+                                             withString:@"shk = hidden;"
+                                                options:NSRegularExpressionSearch
+                                                  range:NSMakeRange(0, reqDict.description.length)]
+                   .UTF8String ?: "(none)");
         NSMutableDictionary *respDict = [NSMutableDictionary dictionary];
         NSArray *streams = reqDict[@"streams"];
 
@@ -4645,7 +4204,6 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
             }
 
             /* Extract iPhone's IP from socket peer address */
-            g_rtsp_sock = sock;
             struct sockaddr_storage peerAddr;
             socklen_t peerLen = sizeof(peerAddr);
             if (getpeername(sock, (struct sockaddr *)&peerAddr, &peerLen) == 0) {
@@ -4674,11 +4232,11 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
             /* Allocate control ports if not already done */
             if (!g_session_active) {
                 if (g_timing_fd < 0)
-                    g_timing_fd = bind_udp_port(&g_timing_port);
+                    g_timing_fd = open_port(SOCK_DGRAM, &g_timing_port);
                 if (g_event_fd < 0)
-                    g_event_fd = bind_tcp_port(&g_event_port);
+                    g_event_fd = open_port(SOCK_STREAM, &g_event_port);
                 if (g_keepalive_fd < 0)
-                    g_keepalive_fd = bind_udp_port(&g_keepalive_port);
+                    g_keepalive_fd = open_port(SOCK_DGRAM, &g_keepalive_port);
                 g_session_active = true;
 
                 /* Start background threads for timing, event, keepalive */
@@ -4733,7 +4291,7 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
                 /* Screen is H.264/TCP. CarPlay audio types 100/101/102 are
                  * encrypted RTP/UDP and are handled by dedicated receivers. */
                 if (type == 110) {
-                    dataFd = bind_screen_tcp_port(&dataPort, g_iphone_family);
+                    dataFd = open_screen_port(&dataPort, g_iphone_family);
                     printf("[NET] screen/video dataPort=%u fd=%d family=%s\n",
                            dataPort, dataFd,
                            addr_family_name(socket_bound_family(dataFd)));
@@ -4790,8 +4348,8 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
                             audio, "replaced by a new SETUP");
                     }
                     dataFd = bufferedTCP
-                        ? bind_tcp_port(&dataPort)
-                        : bind_udp_port(&dataPort);
+                        ? open_port(SOCK_STREAM, &dataPort)
+                        : open_port(SOCK_DGRAM, &dataPort);
                     if (audio && dataFd >= 0) {
                         audio->dataFd = dataFd;
                         audio->dataPort = dataPort;
@@ -4920,7 +4478,7 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
                         if (type == 102) {
                             uint16_t controlPort = 0;
                             int controlFd =
-                                bind_udp_port(&controlPort);
+                                open_port(SOCK_DGRAM, &controlPort);
                             audio->controlFd = controlFd;
                             audio->controlPort = controlPort;
                             if (controlFd >= 0)
@@ -4941,7 +4499,7 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
                         start_audio_receiver(audio);
                     }
                 } else {
-                    dataFd = bind_udp_port(&dataPort);
+                    dataFd = open_port(SOCK_DGRAM, &dataPort);
                     printf("[NET] auxiliary stream=%d UDP dataPort=%u fd=%d\n",
                            type, dataPort, dataFd);
                 }
@@ -4952,7 +4510,7 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
                 if (type != 110 && type != 100 && type != 101 &&
                     type != 102 && type != 103) {
                     uint16_t ctrlPort = 0;
-                    int ctrlFd = bind_udp_port(&ctrlPort);
+                    int ctrlFd = open_port(SOCK_DGRAM, &ctrlPort);
                     rs[@"controlPort"] = @(ctrlPort);
                     /* Keep control fd alive — just log for now */
                     if (ctrlFd >= 0) {
@@ -4996,8 +4554,6 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
  * Endpoint: RTSP RECORD / TEARDOWN / FLUSH / other
  * ═══════════════════════════════════════════════════════════════ */
 
-static bool g_recording = false;
-
 static void handle_record(int sock, const HTTPReq *r) {
     printf("[AP] -> RECORD (CSeq=%d)\n", r->cseq);
 
@@ -5007,8 +4563,6 @@ static void handle_record(int sock, const HTTPReq *r) {
                      NULL, NULL, 0, r->cseq);
         return;
     }
-
-    g_recording = true;
 
     /* Ensure background threads are running */
     start_timing_thread();
@@ -5047,45 +4601,24 @@ static void handle_teardown(int sock, const HTTPReq *r) {
     printf("[AP] -> TEARDOWN (CSeq=%d, bodyLen=%zu)\n", r->cseq, r->bodyLen);
 
     bool hadStreamTargets = false;
-    if (r->body && r->bodyLen > 0) {
-        @autoreleasepool {
-            NSData *d = [NSData dataWithBytesNoCopy:(void *)r->body
-                                             length:r->bodyLen
-                                       freeWhenDone:NO];
-            id obj = [NSPropertyListSerialization
-                propertyListWithData:d options:0 format:NULL error:NULL];
-            if (obj) {
-                printf("[AP] TEARDOWN plist: %s\n",
-                       [[obj description] UTF8String]);
-                if ([obj isKindOfClass:[NSDictionary class]]) {
-                    NSArray *streams = obj[@"streams"];
-                    if ([streams isKindOfClass:[NSArray class]] &&
-                        streams.count > 0) {
-                        hadStreamTargets = true;
-                        for (id entry in streams) {
-                            if (![entry isKindOfClass:
-                                    [NSDictionary class]]) continue;
-                            NSNumber *type = entry[@"type"];
-                            carplay_audio_stream_t *audio =
-                                audio_stream_for_type(
-                                    type.unsignedIntValue);
-                            if (audio)
-                                stop_audio_receiver(
-                                    audio, "sender stream TEARDOWN");
-                        }
-                    }
-                }
-            } else {
-                printf("[AP] TEARDOWN hex (%zu):", r->bodyLen);
-                size_t n = r->bodyLen > 256 ? 256 : r->bodyLen;
-                for (size_t i = 0; i < n; i++) printf(" %02X", r->body[i]);
-                printf("\n");
+    @autoreleasepool {
+        NSDictionary *body = plist_body(r);
+        printf("[AP] TEARDOWN plist: %s\n", body.description.UTF8String ?: "(none)");
+        NSArray *streams = body[@"streams"];
+        if ([streams isKindOfClass:[NSArray class]] && streams.count > 0) {
+            hadStreamTargets = true;
+            for (id entry in streams) {
+                if (![entry isKindOfClass:[NSDictionary class]]) continue;
+                unsigned type = [entry[@"type"] unsignedIntValue];
+                carplay_audio_stream_t *audio = audio_stream_for_type(type);
+                if (audio) stop_audio_receiver(audio, "sender stream TEARDOWN");
+                if (type == 110) g_screen_listen_fd = -1;
             }
         }
     }
 
     if (!hadStreamTargets) {
-        g_recording = false;
+        g_screen_listen_fd = -1;
         __sync_add_and_fetch(&g_timing_maintenance_generation, 1);
         for (size_t index = 0;
              index < sizeof(g_audio_streams) /
@@ -5104,17 +4637,7 @@ static void handle_teardown(int sock, const HTTPReq *r) {
 
 static void handle_setrate(int sock, const HTTPReq *r) {
     @autoreleasepool {
-        NSDictionary *request = nil;
-        if (r->body && r->bodyLen > 0) {
-            NSData *data = [NSData dataWithBytesNoCopy:(void *)r->body
-                                                length:r->bodyLen
-                                          freeWhenDone:NO];
-            id object = [NSPropertyListSerialization
-                propertyListWithData:data options:0 format:NULL error:NULL];
-            if ([object isKindOfClass:[NSDictionary class]])
-                request = object;
-        }
-
+        NSDictionary *request = plist_body(r);
         NSNumber *rtpTime = request[@"rtpTime"];
         NSNumber *rate = request[@"rate"];
         if (!rtpTime || !rate) {
@@ -5179,17 +4702,7 @@ static void handle_setrate(int sock, const HTTPReq *r) {
 
 static void handle_setrate_anchor_time(int sock, const HTTPReq *r) {
     @autoreleasepool {
-        NSDictionary *request = nil;
-        if (r->body && r->bodyLen > 0) {
-            NSData *data = [NSData dataWithBytesNoCopy:(void *)r->body
-                                                length:r->bodyLen
-                                          freeWhenDone:NO];
-            id object = [NSPropertyListSerialization
-                propertyListWithData:data options:0 format:NULL error:NULL];
-            if ([object isKindOfClass:[NSDictionary class]])
-                request = object;
-        }
-
+        NSDictionary *request = plist_body(r);
         NSNumber *rate = request[@"rate"];
         if (!rate) {
             printf("[AUDIO] SETRATEANCHORTIME missing rate\n");
@@ -5214,17 +4727,7 @@ static void handle_setrate_anchor_time(int sock, const HTTPReq *r) {
 
 static void handle_flush_buffered(int sock, const HTTPReq *r) {
     @autoreleasepool {
-        NSDictionary *request = nil;
-        if (r->body && r->bodyLen > 0) {
-            NSData *data = [NSData dataWithBytesNoCopy:(void *)r->body
-                                                length:r->bodyLen
-                                          freeWhenDone:NO];
-            id object = [NSPropertyListSerialization
-                propertyListWithData:data options:0 format:NULL error:NULL];
-            if ([object isKindOfClass:[NSDictionary class]])
-                request = object;
-        }
-
+        NSDictionary *request = plist_body(r);
         NSNumber *flushUntilSeq = request[@"flushUntilSeq"];
         NSNumber *flushUntilTS = request[@"flushUntilTS"];
         if (!flushUntilSeq || !flushUntilTS) {
@@ -5287,9 +4790,6 @@ static void handle_rtsp_generic(int sock, const HTTPReq *r) {
  * Endpoint: POST /command, /feedback
  * ═══════════════════════════════════════════════════════════════ */
 
-static NSDictionary *g_modes_state = nil;
-
-
 static void handle_command_dictionary(NSDictionary *command) {
     NSString *type = command[@"type"];
     if (![type isKindOfClass:[NSString class]]) return;
@@ -5297,9 +4797,7 @@ static void handle_command_dictionary(NSDictionary *command) {
     if ([type isEqualToString:@"modesChanged"]) {
         NSDictionary *params = command[@"params"];
         if ([params isKindOfClass:[NSDictionary class]]) {
-            g_modes_state = [params copy];
-            printf("[CONTROL] modesChanged state updated: %s\n",
-                   g_modes_state.description.UTF8String);
+            printf("[CONTROL] modesChanged: %s\n", params.description.UTF8String);
         }
     } else if ([type isEqualToString:@"disableBluetooth"]) {
         const uint8_t request = 1;
@@ -5324,13 +4822,7 @@ static bool process_event_command_frame(const uint8_t *bytes, size_t length) {
         request.bodyLen < request.contentLength) return false;
 
     @autoreleasepool {
-        NSData *data = [NSData dataWithBytesNoCopy:(void *)request.body
-                                            length:request.bodyLen
-                                      freeWhenDone:NO];
-        id object = [NSPropertyListSerialization
-            propertyListWithData:data options:0 format:NULL error:NULL];
-        if ([object isKindOfClass:[NSDictionary class]])
-            handle_command_dictionary(object);
+        handle_command_dictionary(plist_body(&request));
     }
 
     char response[160];
@@ -5408,18 +4900,11 @@ static void handle_post_generic(int sock, const HTTPReq *r) {
            r->contentType[0] ? r->contentType : "none");
 
     if (r->body && r->bodyLen > 0) {
-        /* Try binary plist */
         @autoreleasepool {
-            NSData *d = [NSData dataWithBytesNoCopy:(void *)r->body
-                                             length:r->bodyLen
-                                       freeWhenDone:NO];
-            id obj = [NSPropertyListSerialization
-                propertyListWithData:d options:0 format:NULL error:NULL];
-            if (obj) {
-                printf("[AP] plist: %s\n", [[obj description] UTF8String]);
-                if (strstr(r->path, "/command") &&
-                    [obj isKindOfClass:[NSDictionary class]])
-                    handle_command_dictionary(obj);
+            NSDictionary *body = plist_body(r);
+            if (body) {
+                printf("[AP] plist: %s\n", body.description.UTF8String);
+                if (strstr(r->path, "/command")) handle_command_dictionary(body);
             } else {
                 printf("[AP] hex (%zu):", r->bodyLen);
                 size_t n = r->bodyLen > 256 ? 256 : r->bodyLen;
@@ -5439,9 +4924,25 @@ static void handle_post_generic(int sock, const HTTPReq *r) {
  * Request Router
  * ═══════════════════════════════════════════════════════════════ */
 
+/* What a connection may do before pair-verify: ask who we are and log in.
+ * Everything else touches a session, and anyone on the Wi-Fi can connect. */
+static bool allowed_before_login(const HTTPReq *r) {
+    if (strcasecmp(r->method, "POST") == 0)
+        return strstr(r->path, "/pair-setup") || strstr(r->path, "/pair-verify") ||
+               strstr(r->path, "/auth-setup") || strstr(r->path, "/fp-setup");
+    return strcasecmp(r->method, "GET") == 0 || strcasecmp(r->method, "OPTIONS") == 0;
+}
+
 static void route_request(int sock, const HTTPReq *r) {
     printf("\n[AP] ── %s %s %s ──\n", r->method, r->path, r->protocol);
     fflush(stdout);
+
+    if (!g_enc.active && !allowed_before_login(r)) {
+        printf("[AP] Refused before login\n");
+        send_response(sock, strncmp(r->protocol, "RTSP", 4) == 0 ? "RTSP/1.0" : "HTTP/1.1",
+                      403, "Forbidden", NULL, NULL, 0, r->cseq);
+        return;
+    }
 
     if (strcasecmp(r->method, "GET") == 0) {
         if (strstr(r->path, "/info"))
@@ -5497,6 +4998,8 @@ static void route_request(int sock, const HTTPReq *r) {
  * TCP Listener — port 7000 with keep-alive
  * ═══════════════════════════════════════════════════════════════ */
 
+static void start_peer_keepalive(const struct sockaddr *peer);
+
 static void handle_client(int c) {
     uint8_t buf[65536];
     size_t bufUsed = 0;
@@ -5516,6 +5019,8 @@ static void handle_client(int c) {
     setsockopt(c, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
 
     while (1) {
+        /* Another connection logged in; its keys are not for this one. */
+        if (g_enc.active && g_enc_sock != c) break;
         /* Both modes append to buf, so a request split over several reads
          * (Apple splits encrypted records at 1 KiB) is joined before parsing. */
         if (g_enc.active) {
@@ -5575,6 +5080,7 @@ static void handle_client(int c) {
                 break;
             }
             bufUsed += n;
+            if (g_enc.active) break;    /* logged in elsewhere while we waited */
         }
 
         /* Route every complete request in buf */
@@ -5588,20 +5094,28 @@ static void handle_client(int c) {
             size_t totalSize = (r.body - buf) + r.contentLength;
             memmove(buf, buf + totalSize, bufUsed - totalSize);
             bufUsed -= totalSize;
-            /* pair-verify just turned encryption on: plaintext leftovers aren't part of it */
-            if (g_enc.active != wasEncrypted) { bufUsed = 0; break; }
+            if (g_enc.active != wasEncrypted) {
+                struct sockaddr_storage peer;
+                socklen_t peerLen = sizeof(peer);
+                if (g_enc_sock == c && getpeername(c, (struct sockaddr *)&peer, &peerLen) == 0)
+                    start_peer_keepalive((struct sockaddr *)&peer);
+                /* pair-verify just turned encryption on: plaintext leftovers aren't part of it */
+                bufUsed = 0;
+                break;
+            }
         }
         if (bufUsed >= sizeof(buf) - 1) {
             printf("[AP] Buffer overflow, dropping\n");
             bufUsed = 0;
         }
     }
+    bool wasSession = g_enc.active && g_enc_sock == c;
     close(c);
     printf("[AP] Connection closed\n");
     /* A session uses one encrypted control connection. Once it ends, by
      * TEARDOWN, the iPhone closing it, or the iPhone leaving Wi-Fi, exit so
      * Showcase stops the session the same way the Stop button does. */
-    if (g_enc.active) {
+    if (wasSession) {
         printf("[AP] CarPlay session ended; exiting\n");
         fflush(stdout);
         exit(0);
@@ -5783,7 +5297,6 @@ static bool start_airplay_server(uint16_t port) {
                    host, serv, addr_family_name(ca.ss_family));
             fflush(stdout);
             app_send_status(STATUS_IPHONE_CONNECTED);
-            start_peer_keepalive((struct sockaddr *)&ca);
 
             /* Handle each connection in its own dispatch queue */
             dispatch_async(dispatch_get_global_queue(0, 0), ^{
@@ -5887,18 +5400,66 @@ static int try_connect(const char *host, uint16_t port, uint32_t ifIndex,
 }
 
 /* ═══════════════════════════════════════════════════════════════
- * Ctrl Service State — stored globally for re-resolution
+ * Which iPhone to call
  * ═══════════════════════════════════════════════════════════════ */
 
-static char g_ctrlName[256]    = {0};
-static char g_ctrlRegType[256] = {0};
-static char g_ctrlDomain[256]  = {0};
-static uint32_t g_ctrlIfIndex  = 0;
-static volatile bool g_ctrlFound = false;
-static volatile bool g_ctrlConnected = false;
+/* iPhones seen on the network (_carplay-ctrl._tcp), the newest last. */
+typedef struct {
+    char name[256], regType[256], domain[256];
+    uint32_t ifIndex;
+} ctrl_advert_t;
+#define CTRL_MAX_ADVERTS 8
+static ctrl_advert_t g_ctrl_adverts[CTRL_MAX_ADVERTS];
+static int g_ctrl_advert_count = 0;
+static pthread_mutex_t g_ctrl_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void remember_ctrl_advert(const char *name, const char *regType,
+                                 const char *domain, uint32_t ifIndex) {
+    pthread_mutex_lock(&g_ctrl_lock);
+    int at = 0;
+    while (at < g_ctrl_advert_count &&
+           (strcmp(g_ctrl_adverts[at].name, name) || g_ctrl_adverts[at].ifIndex != ifIndex)) at++;
+    if (at == g_ctrl_advert_count && at < CTRL_MAX_ADVERTS) {
+        g_ctrl_advert_count++;
+    } else {                        /* seen before, or full: make room at the end */
+        if (at == CTRL_MAX_ADVERTS) at = 0;
+        memmove(&g_ctrl_adverts[at], &g_ctrl_adverts[at + 1],
+                (size_t)(g_ctrl_advert_count - at - 1) * sizeof(g_ctrl_adverts[0]));
+    }
+    ctrl_advert_t *advert = &g_ctrl_adverts[g_ctrl_advert_count - 1];
+    snprintf(advert->name, sizeof(advert->name), "%s", name);
+    snprintf(advert->regType, sizeof(advert->regType), "%s", regType);
+    snprintf(advert->domain, sizeof(advert->domain), "%s", domain);
+    advert->ifIndex = ifIndex;
+    pthread_mutex_unlock(&g_ctrl_lock);
+}
+
+/* True for a paired iPhone that isn't the picked one; carplay_bt turns that one
+ * away too. Anything else goes through, so an iPhone that advertises some
+ * other id, or none, can still connect. */
+static bool is_other_iphone(const char *id) {
+    char line[300] = "";
+    FILE *file = fopen(LAST_IPHONE_PATH, "r");
+    if (!file) return false;
+    bool picked = fgets(line, sizeof(line), file) && strlen(line) >= 17;
+    fclose(file);
+    if (!picked || strlen(id) != 17 || !strncasecmp(line, id, 17)) return false;
+    file = fopen(KNOWN_IPHONES_PATH, "r");
+    bool known = false;
+    while (file && !known && fgets(line, sizeof(line), file))
+        known = !strncasecmp(line, id, 17);
+    if (file) fclose(file);
+    return known;
+}
 
 /* Synchronous re-resolve: returns fresh port, or 0 on failure */
-typedef struct { char host[256]; uint16_t port; bool resolved; } ResolveResult;
+typedef struct {
+    char host[256];
+    char id[18];            /* the iPhone's Bluetooth address, when it says so */
+    uint16_t port;
+    uint32_t ifIndex;
+    bool resolved;
+} ResolveResult;
 
 static void sync_resolve_cb(DNSServiceRef ref, DNSServiceFlags flags,
                              uint32_t ifIndex, DNSServiceErrorType err,
@@ -5906,22 +5467,24 @@ static void sync_resolve_cb(DNSServiceRef ref, DNSServiceFlags flags,
                              uint16_t port, uint16_t txtLen,
                              const unsigned char *txtRecord, void *ctx) {
     (void)ref; (void)flags; (void)ifIndex; (void)fullname;
-    (void)txtLen; (void)txtRecord;
     ResolveResult *r = (ResolveResult *)ctx;
     if (err == kDNSServiceErr_NoError) {
         trim_dot(hosttarget, r->host, sizeof(r->host));
         r->port = ntohs(port);
         r->resolved = true;
+        uint8_t length = 0;
+        const char *id = TXTRecordGetValuePtr(txtLen, txtRecord, "id", &length);
+        if (id) snprintf(r->id, sizeof(r->id), "%.*s", (int)length, id);
     }
 }
 
-static bool resolve_ctrl_port(ResolveResult *out) {
-    if (!g_ctrlFound) return false;
-
+static bool resolve_advert(const ctrl_advert_t *advert, ResolveResult *out) {
+    memset(out, 0, sizeof(*out));
+    out->ifIndex = advert->ifIndex;
     DNSServiceRef ref = NULL;
     DNSServiceErrorType e = DNSServiceResolve(
-        &ref, kDNSServiceFlagsForceMulticast, g_ctrlIfIndex,
-        g_ctrlName, g_ctrlRegType, g_ctrlDomain,
+        &ref, kDNSServiceFlagsForceMulticast, advert->ifIndex,
+        advert->name, advert->regType, advert->domain,
         sync_resolve_cb, out);
     if (e != kDNSServiceErr_NoError) return false;
 
@@ -5938,13 +5501,34 @@ static bool resolve_ctrl_port(ResolveResult *out) {
     return out->resolved;
 }
 
+/* The newest advert that answers and isn't another paired iPhone. */
+static bool resolve_ctrl_port(ResolveResult *out) {
+    static char lastId[18];
+    ctrl_advert_t adverts[CTRL_MAX_ADVERTS];
+    pthread_mutex_lock(&g_ctrl_lock);
+    int count = g_ctrl_advert_count;
+    memcpy(adverts, g_ctrl_adverts, sizeof(adverts));
+    pthread_mutex_unlock(&g_ctrl_lock);
+
+    while (count-- > 0) {
+        if (!resolve_advert(&adverts[count], out)) continue;
+        bool other = is_other_iphone(out->id);
+        if (strcmp(lastId, out->id)) {
+            printf("[CTRL] iPhone id=%s%s\n", out->id,
+                   other ? ", not the picked one; skipping it" : "");
+            snprintf(lastId, sizeof(lastId), "%s", out->id);
+        }
+        if (!other) return true;
+    }
+    return false;
+}
+
 /* ═══════════════════════════════════════════════════════════════
  * Ctrl Channel — smart connect with re-resolve on failure
  * ═══════════════════════════════════════════════════════════════ */
 
 static void ctrl_send_connect(int sock, const char *host) {
     printf("[CTRL] *** Connected to CarPlay control channel ***\n");
-    g_ctrlConnected = true;
 
     /* Send GET /ctrl-int/1/connect
      * CRITICAL: AirPlay-Receiver-Device-ID must be DECIMAL INTEGER,
@@ -6045,14 +5629,12 @@ static void ctrl_send_connect(int sock, const char *host) {
 
 done:
     close(sock);
-    g_ctrlConnected = false;
     printf("[CTRL] Control channel closed\n");
     fflush(stdout);
 }
 
-static void ctrl_connect_thread(void *ctx) {
-    (void)ctx;
-
+/* False when the iPhone was there but every connect failed. */
+static bool ctrl_connect_phone(void) {
     /* ── Phase 1: Wait for iPhone to actually be on the network ──
      * mDNS browse returns cached results from previous sessions, so we
      * often fire before the BT handshake has even happened. We probe
@@ -6063,7 +5645,7 @@ static void ctrl_connect_thread(void *ctx) {
 
     int waitSecs = 0;
     while (1) {
-        ResolveResult rr = { .resolved = false };
+        ResolveResult rr;
         if (!resolve_ctrl_port(&rr)) {
             sleep(1); waitSecs += 1;
             if (waitSecs % 30 == 0)
@@ -6073,11 +5655,11 @@ static void ctrl_connect_thread(void *ctx) {
 
         /* Ports change between sessions. Re-resolve promptly so a cached
          * endpoint cannot stall the new Bluetooth-to-Wi-Fi handoff. */
-        int sock = try_connect(rr.host, rr.port, g_ctrlIfIndex, false, 1);
+        int sock = try_connect(rr.host, rr.port, rr.ifIndex, false, 1);
         if (sock >= 0) {
             /* Connected on first probe! */
             ctrl_send_connect(sock, rr.host);
-            return;
+            return true;
         }
 
         int connectError = errno;
@@ -6104,7 +5686,7 @@ static void ctrl_connect_thread(void *ctx) {
      * Now we do the verbose re-resolve loop since we know the
      * iPhone is actually on the network. */
     for (int round = 1; round <= CTRL_RESOLVE_ROUNDS; round++) {
-        ResolveResult rr = { .resolved = false };
+        ResolveResult rr;
         printf("[CTRL] Resolve round %d/%d...\n", round, CTRL_RESOLVE_ROUNDS);
 
         if (!resolve_ctrl_port(&rr)) {
@@ -6120,10 +5702,10 @@ static void ctrl_connect_thread(void *ctx) {
                    attempt, CTRL_CONNECT_ATTEMPTS,
                    rr.host, (unsigned)rr.port);
 
-            int sock = try_connect(rr.host, rr.port, g_ctrlIfIndex, true, 5);
+            int sock = try_connect(rr.host, rr.port, rr.ifIndex, true, 5);
             if (sock >= 0) {
                 ctrl_send_connect(sock, rr.host);
-                return;
+                return true;
             }
 
             if (errno == ECONNREFUSED) {
@@ -6141,7 +5723,8 @@ static void ctrl_connect_thread(void *ctx) {
             sleep(CTRL_RETRY_SEC);
         }
     }
-    printf("[CTRL] *** ALL RESOLVE ROUNDS EXHAUSTED ***\n");
+    printf("[CTRL] *** ALL RESOLVE ROUNDS EXHAUSTED, starting over ***\n");
+    return false;
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -6171,19 +5754,14 @@ static void browse_callback(DNSServiceRef ref, DNSServiceFlags flags,
         printf("\n[MDNS] *** FOUND: %s.%s%s (if=%u) ***\n",
                name, regtype, domain, ifIndex);
 
-        /* Store service info for re-resolution */
-        snprintf(g_ctrlName, sizeof(g_ctrlName), "%s", name);
-        snprintf(g_ctrlRegType, sizeof(g_ctrlRegType), "%s", regtype);
-        snprintf(g_ctrlDomain, sizeof(g_ctrlDomain), "%s", domain);
-        g_ctrlIfIndex = ifIndex;
+        remember_ctrl_advert(name, regtype, domain, ifIndex);
 
-        /* Only spawn ctrl thread once */
-        if (!g_ctrlFound) {
-            g_ctrlFound = true;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
             dispatch_async(dispatch_get_global_queue(0, 0), ^{
-                ctrl_connect_thread(NULL);
+                while (!ctrl_connect_phone()) {}
             });
-        }
+        });
     } else {
         printf("[MDNS] Removed: %s.%s%s\n", name, regtype, domain);
     }
@@ -6197,16 +5775,14 @@ static TXTRecordRef build_airplay_txt(void) {
     TXTRecordRef txt;
     TXTRecordCreate(&txt, 0, NULL);
 
-    const char *ft = g_useHK ? FEATURES_WITH_HK : FEATURES_NO_HK;
-
     /* Apple SDK order: deviceid, features, fv, flags, model, protovers, pi, pk, srcvers */
     TXTRecordSetValue(&txt, "deviceid",    strlen(DEVICE_ID),      DEVICE_ID);
-    TXTRecordSetValue(&txt, "features",    strlen(ft),             ft);
+    TXTRecordSetValue(&txt, "features",    strlen(FEATURES),       FEATURES);
     TXTRecordSetValue(&txt, "flags",       strlen("0x4"),          "0x4");
     TXTRecordSetValue(&txt, "model",       strlen(MODEL_NAME),    MODEL_NAME);
     TXTRecordSetValue(&txt, "protovers",   3,                      "1.1");
     TXTRecordSetValue(&txt, "pi",          strlen(HK_PI),         HK_PI);
-    TXTRecordSetValue(&txt, "pk",          strlen(HK_PK),         HK_PK);
+    TXTRecordSetValue(&txt, "pk",          strlen(g_pairing_pk_hex), g_pairing_pk_hex);
     TXTRecordSetValue(&txt, "srcvers",     strlen(SOURCE_VERSION), SOURCE_VERSION);
     return txt;
 }
@@ -6221,8 +5797,6 @@ static TXTRecordRef build_airplay_txt(void) {
 static TXTRecordRef build_raop_txt(void) {
     TXTRecordRef txt;
     TXTRecordCreate(&txt, 0, NULL);
-
-    const char *ft = g_useHK ? FEATURES_WITH_HK : FEATURES_NO_HK;
 
     TXTRecordSetValue(&txt, "txtvers",  1,                      "1");
     TXTRecordSetValue(&txt, "ch",       1,                      "2");
@@ -6239,8 +5813,8 @@ static TXTRecordRef build_raop_txt(void) {
     TXTRecordSetValue(&txt, "vs",       strlen(SOURCE_VERSION), SOURCE_VERSION);
     TXTRecordSetValue(&txt, "am",       strlen(MODEL_NAME),     MODEL_NAME);
     TXTRecordSetValue(&txt, "sf",       3,                      "0x0");
-    TXTRecordSetValue(&txt, "ft",       strlen(ft),             ft);
-    TXTRecordSetValue(&txt, "pk",       strlen(HK_PK),          HK_PK);
+    TXTRecordSetValue(&txt, "ft",       strlen(FEATURES),       FEATURES);
+    TXTRecordSetValue(&txt, "pk",       strlen(g_pairing_pk_hex), g_pairing_pk_hex);
     return txt;
 }
 
@@ -6594,20 +6168,8 @@ int main(int argc, char *argv[]) {
     /* Parse car name (--name X) early so g_instance_name/g_raop_name are set */
     parse_args(argc, argv);
 
-    /* Parse remaining flags */
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--hk") == 0) {
-            g_useHK = true;
-            printf("[SVC] HomeKit pairing ENABLED (features: %s)\n",
-                   FEATURES_WITH_HK);
-        }
-    }
-
     signal(SIGPIPE, SIG_IGN);
-    if (g_baa_broker_mode) {
-        printf("[SVC] Starting pre-hotspot BAA broker mode\n");
-        return run_baa_broker();
-    }
+    if (g_check_identity) return load_identity() ? 0 : 1;
     g_event_send_lock = dispatch_semaphore_create(1);
     g_app_send_lock = dispatch_semaphore_create(1);
     g_video_config_lock = dispatch_semaphore_create(1);
@@ -6621,21 +6183,18 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    printf("[SVC] CarPlay Network Services v5.1 (real Ed25519 pk, no HK)\n");
+    printf("[SVC] CarPlay Network Services v5.1\n");
     printf("[SVC] DeviceID:  %s\n", DEVICE_ID);
-    printf("[SVC] Features:  %s\n", g_useHK ? FEATURES_WITH_HK : FEATURES_NO_HK);
+    printf("[SVC] Features:  %s\n", FEATURES);
     printf("[SVC] Model:     %s\n", MODEL_NAME);
     printf("[SVC] srcvers:   %s\n", SOURCE_VERSION);
-    printf("[SVC] HK:        %s\n", g_useHK ? "YES" : "NO");
     printf("[SVC] RAOP name: %s\n", g_raop_name);
     printf("[SVC] Display:   %ux%u @ %u FPS\n",
            g_display_width, g_display_height, g_display_fps);
     printf("[SVC] pi:        %s\n", HK_PI);
-    printf("[SVC] pk:        %s\n", HK_PK);
-    printf("[SVC] Ed25519:   REAL keypair (sk stored for pair-verify)\n");
+    printf("[SVC] pk:        %s\n", g_pairing_pk_hex);
 
-    /* Load the certificate preheated by the long-lived broker helper. */
-    load_baa_from_broker();
+    load_identity();
 
     /* Prefer bridge100 when it is already present. Personal Hotspot can
      * briefly remove and recreate the bridge during the Bluetooth-to-Wi-Fi
@@ -6716,7 +6275,7 @@ int main(int argc, char *argv[]) {
     start_mdns_reannounce_loop(regRef, raopRef);
 
     /* Browse for _carplay-ctrl._tcp on bridge100.
-     * Browse fires immediately with cached results, but ctrl_connect_thread
+     * Browse fires immediately with cached results, but ctrl_connect_phone
      * re-resolves with kDNSServiceFlagsForceMulticast on each round,
      * so stale ports get refreshed automatically. */
     printf("[MDNS] Browsing for _carplay-ctrl._tcp on %s (if=%u)...\n",

@@ -2,11 +2,11 @@
 same format placeholders, and the generated .strings files are current."""
 from pathlib import Path
 import re
-import subprocess
 import sys
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / 'tools/localization'))
+from generate import strings_file  # noqa: E402
 from keys import keys  # noqa: E402
 from translations import LANGUAGES, T  # noqa: E402
 
@@ -22,11 +22,5 @@ for key, values in T.items():
 
 for language in LANGUAGES:
     path = root / f'source/Localizations/{language}.lproj/Localizable.strings'
-    # plutil parses .strings the way NSBundle does.
-    parsed = subprocess.run(['plutil', '-convert', 'json', '-o', '-', str(path)],
-                            capture_output=True, text=True, check=True).stdout
-    import json
-    table = json.loads(parsed)
-    index = LANGUAGES.index(language)
-    assert table == {k: T[k][index] for k in used}, language
+    assert path.read_text(encoding='utf-8') == strings_file(language), f'{language}: run tools/localization/generate.py'
 print(f'PASS: {len(used)} strings in {len(LANGUAGES)} languages; placeholders match; .strings files current')

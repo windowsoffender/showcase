@@ -21,6 +21,9 @@ typedef struct mfi_local mfi_local_t;
 // Copies both documents. Returns NULL with a reason in `err` when either is unusable.
 mfi_local_t *mfi_local_load(const uint8_t *cert, size_t cert_len, const uint8_t *pk8, size_t pk8_len,
                             char *err, size_t err_cap);
+// Loads the identity installed on this iPad: the writable copy first, so it can be replaced without
+// reinstalling, then the one inside the app.
+mfi_local_t *mfi_local_load_installed(char *err, size_t err_cap);
 void mfi_local_free(mfi_local_t *m);
 
 const uint8_t *mfi_local_certificate(const mfi_local_t *m, size_t *len);
