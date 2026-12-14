@@ -16,7 +16,7 @@ What I changed from the original:
 - Siri and calls use the iPad's mic. This is new and calls aren't tested much yet
 - CarPlay keeps running when you switch to another app
 
-It's based on Beta 5-2. Nothing from Beta 5-3 is in here yet.
+It's based on Beta 5-2, plus the faster Bluetooth start from Beta 5-3. Nothing else from 5-3 is in here yet.
 
 ## Setting it up on iOS 8
 

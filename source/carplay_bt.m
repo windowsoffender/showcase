@@ -183,8 +183,6 @@ static uint8_t peer_addr[6];            /* peer of the open channel, display ord
 static int have_peer = 0;
 static char peer_name[249];             /* from a remote name request, UTF-8 */
 static uint64_t page_timer[16];         /* opaque timer_source_t, zeroed */
-static uint64_t power_timer[16];        /* fallback for the power-on below */
-static int power_requested = 0;
 /* Service search pattern: the iPhone's iAP2 UUID 00000000-DECA-FADE-DECA-DEAFDECACAFE */
 static uint8_t iap2_device_pattern[] = {
     0x35, 0x11, 0x1C, 0x00, 0x00, 0x00, 0x00, 0xDE, 0xCA, 0xFA, 0xDE,
@@ -529,18 +527,6 @@ static int iphone_is_known(const uint8_t addr[6]) {
 }
 
 static void page_iphone(void);
-
-/* Power on once BTstack says system Bluetooth is off (about 2s), or after 3s
- * if that event never comes, which is what this used to always wait. */
-static void power_on(void) {
-    if (power_requested) return;
-    power_requested = 1;
-    run_loop_remove_timer(power_timer);
-    int power_rc = bt_send_cmd(&btstack_set_power_mode,1);
-    printf("[BT] btstack_set_power_mode rc=%d\n", power_rc);
-}
-
-static void power_timer_fired(void *timer) { power_on(); }
 
 static void page_timer_fired(void *timer) {
     timer_armed = 0;
@@ -1432,9 +1418,6 @@ static void handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t sz) {
        pkt[0]==0x38) return;
 
     switch(pkt[0]) {
-    case 0x64:  /* BTSTACK_EVENT_SYSTEM_BLUETOOTH_ENABLED */
-        if(sz > 2 && pkt[2]==0) power_on();
-        break;
     case 0x60:
         if(pkt[2]==2) perform_bt_setup();
         break;
@@ -1626,11 +1609,11 @@ int main(int argc, char *argv[]) {
         printf("[BT] bt_open rc=%d\n", open_rc);
         if(open_rc) return 1;
         bt_register_packet_handler(handler);
-        int sysbt_rc = bt_send_cmd(&btstack_set_system_bluetooth_enabled,0);
-        printf("[BT] btstack_set_system_bluetooth_enabled(0) rc=%d\n", sysbt_rc);
-        run_loop_set_timer_handler(power_timer, power_timer_fired);
-        run_loop_set_timer(power_timer, 3000);
-        run_loop_add_timer(power_timer);
+        /* Showcase has already unloaded Apple's Bluetooth. Asking BTstack to
+         * turn it off too only flips SpringBoard's switch and sleeps 2 s, so
+         * power the controller on right away. */
+        int power_rc = bt_send_cmd(&btstack_set_power_mode,1);
+        printf("[BT] btstack_set_power_mode rc=%d\n", power_rc);
         run_loop_execute();
     }
     return 0;
