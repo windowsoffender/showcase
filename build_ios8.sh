@@ -40,7 +40,12 @@ mkdir -p "$OUT"
 cd "$SRC"
 
 echo "[1/3] Showcase"
+# libopus: iOS 8 has no Opus codec, and CarPlay sends Siri and calls as Opus.
 "${CC[@]}" -fobjc-arc -o "$OUT/Showcase" Showcase.m \
+    vendor/opus/celt/*.c vendor/opus/silk/*.c vendor/opus/silk/fixed/*.c vendor/opus/src/*.c \
+    -DSHOWCASE_LIBOPUS=1 -DOPUS_BUILD -DFIXED_POINT -DDISABLE_FLOAT_API -DVAR_ARRAYS \
+    -DHAVE_LRINT -DHAVE_LRINTF -Ivendor/opus/include \
+    -iquote vendor/opus/celt -iquote vendor/opus/silk -iquote vendor/opus/silk/fixed \
     -DAPP_VERSION="\"$DISPLAY_VERSION\"" -DPACKAGE_VERSION="\"$PACKAGE_VERSION\"" \
     -framework UIKit -framework AVFoundation -framework AudioToolbox \
     -framework CoreMedia -framework Foundation -framework Security \

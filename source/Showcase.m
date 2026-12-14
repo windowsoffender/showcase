@@ -43,6 +43,11 @@
 #include <math.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
+#if SHOWCASE_LIBOPUS
+/* iOS 8 has no Opus codec (Apple added it in iOS 11) and CarPlay sends Siri
+ * and calls as Opus, so the iOS 8 build brings its own. */
+#include "opus.h"
+#endif
 #include <objc/message.h>
 #include <mach/mach_time.h>
 #include <notify.h>
@@ -283,6 +288,8 @@ static void sc_open_url(NSURL *url) {
 #define MSG_BT_HANDOFF    0x0A   /* services → app, end Bluetooth transport */
 #define MSG_AUDIO_RENDER  0x0B   /* app → services, hardware render clock */
 #define MSG_AUDIO_CONTROL 0x0C   /* services → app, buffered playback control */
+#define MSG_AUDIO_INPUT   0x0D   /* app → services, one encoded mic packet */
+#define MIC_MAX_PAYLOAD   1400   /* same cap as carplay_services */
 #define VIDEO_FRAME_METADATA_SIZE 56
 #define VIDEO_STALE_RECOVERY_MIN_MS 250.0
 
@@ -2328,8 +2335,17 @@ static NSString *validateSSID(NSString *ssid) {
     uint32_t _firstTimestamp;
     double _sendClockTicks;
     double _maxIpcLagMs;
+    AudioFormatID _formatID;
+    AudioQueueRef _micQueue;
+    uint64_t _micPackets;
+    void *_opusDecoder; /* libopus, iOS 8 build only; NULL otherwise */
+    void *_opusEncoder;
 }
 - (instancetype)initWithStreamType:(uint32_t)streamType;
+- (void)startMicrophone;
+- (void)sendMicrophoneBuffer:(AudioQueueBufferRef)buffer
+                     packets:(const AudioStreamPacketDescription *)packets
+                       count:(UInt32)count;
 - (BOOL)configureFormat:(uint64_t)formatMask
         framesPerPacket:(uint32_t)framesPerPacket
                latency:(uint32_t)latencyMs;
@@ -2345,6 +2361,16 @@ static NSString *validateSSID(NSString *ssid) {
 - (void)flushBufferedAudio;
 - (void)stop;
 @end
+
+static void carplay_mic_callback(void *userData, AudioQueueRef queue,
+                                AudioQueueBufferRef buffer,
+                                const AudioTimeStamp *startTime,
+                                UInt32 packetCount,
+                                const AudioStreamPacketDescription *packets) {
+    CarPlayAudioPlayer *player = (__bridge CarPlayAudioPlayer *)userData;
+    [player sendMicrophoneBuffer:buffer packets:packets count:packetCount];
+    AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+}
 
 static void carplay_audio_queue_callback(void *userData, AudioQueueRef queue,
                                          AudioQueueBufferRef buffer) {
@@ -2396,6 +2422,37 @@ static double carplay_host_ticks_per_second(void) {
 }
 
 /* Time from the queue rendering a sample to it leaving the jack, in host ticks. */
+/* CarPlay mic streams running right now (Siri, calls). */
+static volatile int32_t g_carplay_mics = 0;
+
+/* Plain Playback normally, PlayAndRecord only while a mic runs, so music
+ * keeps its usual route. */
+static void carplay_audio_session_update(void) {
+    BOOL record = g_carplay_mics > 0;
+    NSString *category = record ? AVAudioSessionCategoryPlayAndRecord
+                                : AVAudioSessionCategoryPlayback;
+    /* Without it an iPhone would play from the earpiece while recording. */
+    AVAudioSessionCategoryOptions options =
+        record ? AVAudioSessionCategoryOptionDefaultToSpeaker : 0;
+    NSError *sessionError = nil;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    /* setCategory:mode:options:error: is iOS 10+; iOS 8 only has the
+     * category+options variant, and the mode is Default anyway. */
+    if ([session respondsToSelector:@selector(setCategory:mode:options:error:)]) {
+        [session setCategory:category
+                        mode:AVAudioSessionModeDefault
+                     options:options error:&sessionError];
+    } else {
+        [session setCategory:category withOptions:options error:&sessionError];
+    }
+    if (!sessionError) [session setActive:YES error:&sessionError];
+    if (sessionError) {
+        ip_log("audio session %s activation failed: %s",
+               record ? "record" : "playback",
+               sessionError.localizedDescription.UTF8String);
+    }
+}
+
 static uint64_t carplay_audio_output_latency_ticks(void) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
     double seconds = session.outputLatency + session.IOBufferDuration;
@@ -2510,23 +2567,7 @@ static uint64_t carplay_audio_output_latency_ticks(void) {
             return NO;
     }
 
-    NSError *sessionError = nil;
-    AVAudioSession *session = [AVAudioSession sharedInstance];
-    /* setCategory:mode:options:error: is iOS 10+; iOS 8 only has the
-     * category+options variant, and the mode is Default anyway. */
-    if ([session respondsToSelector:@selector(setCategory:mode:options:error:)]) {
-        [session setCategory:AVAudioSessionCategoryPlayback
-                        mode:AVAudioSessionModeDefault
-                     options:0 error:&sessionError];
-    } else {
-        [session setCategory:AVAudioSessionCategoryPlayback
-                 withOptions:0 error:&sessionError];
-    }
-    if (!sessionError) [session setActive:YES error:&sessionError];
-    if (sessionError) {
-        ip_log("audio session activation failed: %s",
-               sessionError.localizedDescription.UTF8String);
-    }
+    carplay_audio_session_update();
 
     AudioStreamBasicDescription asbd;
     memset(&asbd, 0, sizeof(asbd));
@@ -2561,7 +2602,19 @@ static uint64_t carplay_audio_output_latency_ticks(void) {
         _streamType == 102 &&
         (formatMask == 0x00400000ULL ||
          formatMask == 0x00800000ULL);
-    if (_decodeAACToPCM) {
+#if SHOWCASE_LIBOPUS
+    if (formatID == (AudioFormatID)0x6f707573U) {
+        int opusError = OPUS_OK;
+        _opusDecoder = opus_decoder_create((opus_int32)sampleRate,
+                                           (int)channels, &opusError);
+        if (!_opusDecoder) {
+            ip_log("audio stream %u Opus decoder create failed error=%d",
+                   _streamType, opusError);
+            return NO;
+        }
+    }
+#endif
+    if (_decodeAACToPCM || _opusDecoder) {
         memset(&queueASBD, 0, sizeof(queueASBD));
         queueASBD.mSampleRate = sampleRate;
         queueASBD.mFormatID = kAudioFormatLinearPCM;
@@ -2573,6 +2626,8 @@ static uint64_t carplay_audio_output_latency_ticks(void) {
         queueASBD.mBytesPerFrame = channels * 2;
         queueASBD.mFramesPerPacket = 1;
         queueASBD.mBytesPerPacket = queueASBD.mBytesPerFrame;
+    }
+    if (_decodeAACToPCM) {
         OSStatus converterStatus =
             AudioConverterNew(&asbd, &queueASBD, &_audioConverter);
         if (converterStatus != noErr || !_audioConverter) {
@@ -2599,13 +2654,14 @@ static uint64_t carplay_audio_output_latency_ticks(void) {
     }
     AudioQueueSetParameter(_audioQueue, kAudioQueueParam_Volume, 1.0f);
     _formatMask = formatMask;
+    _formatID = formatID;
     _framesPerPacket = asbd.mFramesPerPacket;
     _latencyMs = latencyMs;
     _sampleRate = sampleRate;
     _channels = channels;
     _decodedBytesPerFrame = queueASBD.mBytesPerFrame;
     _decodedPackets = 0;
-    _isPCM = isPCM || _decodeAACToPCM;
+    _isPCM = isPCM || _decodeAACToPCM || _opusDecoder;
     _queuedPackets = 0;
     /*
      * MainHighAudio (102) is scheduled instead: each sample must be heard
@@ -2629,7 +2685,8 @@ static uint64_t carplay_audio_output_latency_ticks(void) {
            _streamType, (unsigned long long)_formatMask, sampleRate,
            (unsigned)channels, _framesPerPacket, _latencyMs,
            (unsigned long)_requiredStartPackets,
-           _decodeAACToPCM ? "decoded-pcm" : "direct");
+           _decodeAACToPCM ? "decoded-pcm"
+                           : _opusDecoder ? "libopus-pcm" : "direct");
     return YES;
 }
 
@@ -2665,7 +2722,7 @@ static uint64_t carplay_audio_output_latency_ticks(void) {
         /* Lost UDP packets: play silence in their slot. Skipping them pulled
          * the rest of the stream ahead of its schedule and off the sender's
          * timeline, and the queue then ran dry on every burst. */
-        if (_decodeAACToPCM && missing <= 64) {
+        if ((_decodeAACToPCM || _opusDecoder) && missing <= 64) {
             UInt32 bytesPerPacket = _framesPerPacket * _decodedBytesPerFrame;
             for (int16_t i = 0; i < missing; i++) {
                 AudioQueueBufferRef silence = NULL;
@@ -2685,7 +2742,7 @@ static uint64_t carplay_audio_output_latency_ticks(void) {
     _lastSequence = sequence;
     _haveSequence = YES;
 
-    UInt32 queueLength = _decodeAACToPCM
+    UInt32 queueLength = _decodeAACToPCM || _opusDecoder
         ? _framesPerPacket * _decodedBytesPerFrame : length;
     AudioQueueBufferRef buffer = NULL;
     OSStatus status =
@@ -2741,6 +2798,22 @@ static uint64_t carplay_audio_output_latency_ticks(void) {
                    length, buffer->mAudioDataByteSize,
                    outputPackets, rms);
         }
+#if SHOWCASE_LIBOPUS
+    } else if (_opusDecoder) {
+        int frames = opus_decode(_opusDecoder, bytes, (opus_int32)length,
+                                 buffer->mAudioData, (int)_framesPerPacket, 0);
+        if (frames <= 0) {
+            AudioQueueFreeBuffer(_audioQueue, buffer);
+            ip_log("audio stream %u Opus decode failed error=%d bytes=%u",
+                   _streamType, frames, length);
+            return;
+        }
+        buffer->mAudioDataByteSize = (UInt32)frames * _decodedBytesPerFrame;
+        if (++_decodedPackets <= 3 || (_decodedPackets % 250) == 0)
+            ip_log("audio stream %u Opus decoded #%llu in=%u frames=%d",
+                   _streamType, (unsigned long long)_decodedPackets,
+                   length, frames);
+#endif
     } else {
         memcpy(buffer->mAudioData, bytes, length);
         buffer->mAudioDataByteSize = length;
@@ -2883,7 +2956,168 @@ static uint64_t carplay_audio_output_latency_ticks(void) {
     }
 }
 
+/* Records the mic in the stream's own format for Siri and calls, one packet
+ * per buffer (20 ms of PCM), for carplay_services to seal and send. */
+- (void)startMicrophone {
+    if (_micQueue || _sampleRate <= 0 || _channels == 0) return;
+#if SHOWCASE_LIBOPUS
+    if (_opusDecoder && !_opusEncoder) {
+        int opusError = OPUS_OK;
+        _opusEncoder = opus_encoder_create((opus_int32)_sampleRate,
+                                           (int)_channels,
+                                           OPUS_APPLICATION_VOIP, &opusError);
+        if (!_opusEncoder) {
+            ip_log("mic stream %u Opus encoder create failed error=%d",
+                   _streamType, opusError);
+            return;
+        }
+    }
+#endif
+    AudioStreamBasicDescription asbd;
+    memset(&asbd, 0, sizeof(asbd));
+    asbd.mSampleRate = _sampleRate;
+    asbd.mChannelsPerFrame = _channels;
+    UInt32 bufferBytes = MIC_MAX_PAYLOAD;
+    if (_isPCM) {
+        /* Host order here; sendMicrophoneBuffer writes big-endian. */
+        asbd.mFormatID = kAudioFormatLinearPCM;
+        asbd.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger |
+                            kLinearPCMFormatFlagIsPacked;
+        asbd.mBitsPerChannel = 16;
+        asbd.mBytesPerFrame = _channels * 2;
+        asbd.mFramesPerPacket = 1;
+        asbd.mBytesPerPacket = asbd.mBytesPerFrame;
+        /* Opus only takes whole frames, so one buffer is one packet. */
+        UInt32 frames = _opusEncoder ? _framesPerPacket
+            : MIN((UInt32)(_sampleRate / 50),
+                  MIC_MAX_PAYLOAD / asbd.mBytesPerFrame);
+        bufferBytes = frames * asbd.mBytesPerFrame;
+    } else {
+        asbd.mFormatID = _formatID;
+        asbd.mFramesPerPacket = _framesPerPacket;
+    }
+
+    /* Input needs PlayAndRecord before the queue exists. */
+    __sync_add_and_fetch(&g_carplay_mics, 1);
+    carplay_audio_session_update();
+    OSStatus status = AudioQueueNewInput(
+        &asbd, carplay_mic_callback, (__bridge void *)self,
+        NULL, NULL, 0, &_micQueue);
+    for (int i = 0; status == noErr && i < 3; i++) {
+        AudioQueueBufferRef buffer = NULL;
+        status = AudioQueueAllocateBuffer(_micQueue, bufferBytes, &buffer);
+        if (status == noErr)
+            status = AudioQueueEnqueueBuffer(_micQueue, buffer, 0, NULL);
+    }
+    if (status == noErr) status = AudioQueueStart(_micQueue, NULL);
+    /* No queue was made, so stopMicrophone won't undo the count; do it here
+     * or the session stays in record mode. */
+    if (status != noErr && !_micQueue) {
+        __sync_sub_and_fetch(&g_carplay_mics, 1);
+        carplay_audio_session_update();
+    }
+    _micPackets = 0;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    const char *permission = "unknown";
+    if ([session respondsToSelector:@selector(recordPermission)]) {
+        AVAudioSessionRecordPermission p = session.recordPermission;
+        permission = p == AVAudioSessionRecordPermissionGranted ? "granted"
+            : p == AVAudioSessionRecordPermissionDenied ? "DENIED"
+            : "not asked";
+    }
+    ip_log("mic stream %u start status=%d %.0fHz/%uch buffer=%u bytes "
+           "permission=%s input=%s",
+           _streamType, (int)status, _sampleRate, (unsigned)_channels,
+           (unsigned)bufferBytes, permission,
+           session.inputAvailable ? "available" : "NONE");
+    if (status != noErr) [self stopMicrophone];
+}
+
+- (void)sendMicrophoneBuffer:(AudioQueueBufferRef)buffer
+                     packets:(const AudioStreamPacketDescription *)packets
+                       count:(UInt32)count {
+    uint8_t message[8 + MIC_MAX_PAYLOAD];
+    memcpy(message, &_streamType, 4);
+#if SHOWCASE_LIBOPUS
+    if (_opusEncoder) {
+        uint32_t frames = buffer->mAudioDataByteSize / (_channels * 2);
+        if (frames != _framesPerPacket) return;
+        opus_int32 length = opus_encode(_opusEncoder, buffer->mAudioData,
+                                        (int)frames, message + 8,
+                                        MIC_MAX_PAYLOAD);
+        if (length <= 0) {
+            ip_log("mic stream %u Opus encode failed error=%d",
+                   _streamType, (int)length);
+            return;
+        }
+        memcpy(message + 4, &frames, 4);
+        send_ipc_payload(MSG_AUDIO_INPUT, message, 8 + (size_t)length);
+        if (++_micPackets <= 3 || (_micPackets % 250) == 0)
+            ip_log("mic stream %u Opus packet #%llu frames=%u bytes=%d",
+                   _streamType, (unsigned long long)_micPackets,
+                   frames, (int)length);
+        return;
+    }
+#endif
+    if (_isPCM) {
+        UInt32 length = MIN(buffer->mAudioDataByteSize, MIC_MAX_PAYLOAD) & ~1U;
+        if (length == 0) return;
+        uint32_t frames = length / (_channels * 2);
+        memcpy(message + 4, &frames, 4);
+        /* CarPlay PCM is big-endian on the wire, same as playback. */
+        const int16_t *samples = buffer->mAudioData;
+        int peak = 0;
+        for (UInt32 i = 0; i < length / 2; i++) {
+            message[8 + 2 * i] = (uint8_t)((uint16_t)samples[i] >> 8);
+            message[9 + 2 * i] = (uint8_t)samples[i];
+            int level = abs((int)samples[i]);
+            if (level > peak) peak = level;
+        }
+        send_ipc_payload(MSG_AUDIO_INPUT, message, 8 + length);
+        if (++_micPackets <= 3 || (_micPackets % 250) == 0)
+            ip_log("mic stream %u packet #%llu frames=%u peak=%d",
+                   _streamType, (unsigned long long)_micPackets,
+                   frames, peak);
+        return;
+    }
+    for (UInt32 i = 0; packets && i < count; i++) {
+        UInt32 length = packets[i].mDataByteSize;
+        if (length == 0 || length > MIC_MAX_PAYLOAD ||
+            packets[i].mStartOffset + length > buffer->mAudioDataByteSize)
+            continue;
+        uint32_t frames = packets[i].mVariableFramesInPacket
+            ? packets[i].mVariableFramesInPacket : _framesPerPacket;
+        memcpy(message + 4, &frames, 4);
+        memcpy(message + 8,
+               (const uint8_t *)buffer->mAudioData + packets[i].mStartOffset,
+               length);
+        send_ipc_payload(MSG_AUDIO_INPUT, message, 8 + length);
+        if (++_micPackets <= 3 || (_micPackets % 250) == 0)
+            ip_log("mic stream %u packet #%llu frames=%u bytes=%u",
+                   _streamType, (unsigned long long)_micPackets,
+                   frames, (unsigned)length);
+    }
+}
+
+- (void)stopMicrophone {
+    if (_micQueue) {
+        AudioQueueStop(_micQueue, true);
+        AudioQueueDispose(_micQueue, true);
+        _micQueue = NULL;
+        __sync_sub_and_fetch(&g_carplay_mics, 1);
+        carplay_audio_session_update();
+        ip_log("mic stream %u stopped after %llu packets",
+               _streamType, (unsigned long long)_micPackets);
+    }
+    /* After the queue stops, so its callback can't encode with it. */
+#if SHOWCASE_LIBOPUS
+    if (_opusEncoder) opus_encoder_destroy(_opusEncoder);
+#endif
+    _opusEncoder = NULL;
+}
+
 - (void)stop {
+    [self stopMicrophone];
     if (_audioQueue) {
         AudioQueueStop(_audioQueue, true);
         AudioQueueDispose(_audioQueue, true);
@@ -2893,6 +3127,10 @@ static uint64_t carplay_audio_output_latency_ticks(void) {
         AudioConverterDispose(_audioConverter);
         _audioConverter = NULL;
     }
+#if SHOWCASE_LIBOPUS
+    if (_opusDecoder) opus_decoder_destroy(_opusDecoder);
+#endif
+    _opusDecoder = NULL;
     _decodeAACToPCM = NO;
     _decodedPackets = 0;
     _sampleRate = 0;
@@ -5331,6 +5569,14 @@ static pid_t reusable_baa_broker(void) {
     CarPlayVideoPriority priority = carplay_video_priority();
     BOOL receiverAudio = [[NSUserDefaults standardUserDefaults]
         boolForKey:RECEIVER_AUDIO_KEY];
+    /* Ask for the mic now, not mid-drive the first time Siri needs it. */
+    if (receiverAudio) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL granted) {
+                ip_log("microphone permission %s", granted ? "granted" : "DENIED");
+            }];
+        });
+    }
     BOOL rightHandDrive = [[NSUserDefaults standardUserDefaults]
         boolForKey:RIGHT_HAND_DRIVE_KEY];
     CarPlayDisplayProfile display =
@@ -6690,13 +6936,15 @@ static bool read_exact(int fd, uint8_t *buf, size_t len) {
                         initWithStreamType:streamType];
                     self.audioPlayers[key] = player;
                 }
+                BOOL wantsMic = len >= 21 && payload[20];
                 ip_log("AudioConfig: stream=%u format=0x%llx "
-                       "framesPerPacket=%u latency=%ums",
+                       "framesPerPacket=%u latency=%ums mic=%d",
                        streamType, (unsigned long long)formatMask,
-                       framesPerPacket, latencyMs);
-                [player configureFormat:formatMask
-                        framesPerPacket:framesPerPacket
-                               latency:latencyMs];
+                       framesPerPacket, latencyMs, wantsMic);
+                if ([player configureFormat:formatMask
+                            framesPerPacket:framesPerPacket
+                                   latency:latencyMs] && wantsMic)
+                    [player startMicrophone];
             }
             free(payload);
         } else if (type == MSG_AUDIO_PACKET) {

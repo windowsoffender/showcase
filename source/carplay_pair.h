@@ -63,11 +63,13 @@ int pair_derive_event_keys(pair_ctx_t *ctx, uint8_t readKey[32], uint8_t writeKe
 
 /* Derive stream encryption key for screen/audio data.
  * streamConnectionID: from SETUP Phase 2 streams array.
- * outKey: 32 bytes — ChaCha20-Poly1305 key to decrypt incoming stream data.
+ * info: "DataStream-Output-Encryption-Key" to decrypt what the iPhone sends,
+ *       "DataStream-Input-Encryption-Key" to encrypt what we send (the mic).
+ * outKey: 32 bytes — ChaCha20-Poly1305 key.
  * Salt = "DataStream-Salt" + decimal(streamConnectionID)
- * Info = "DataStream-Output-Encryption-Key"
  * Returns 0 on success, -1 on error. */
-int pair_derive_stream_key(pair_ctx_t *ctx, uint64_t streamConnectionID, uint8_t outKey[32]);
+int pair_derive_stream_key(pair_ctx_t *ctx, uint64_t streamConnectionID,
+                           const char *info, uint8_t outKey[32]);
 
 /* Destroy pair context and free all resources */
 void pair_ctx_destroy(pair_ctx_t *ctx);

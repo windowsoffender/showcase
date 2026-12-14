@@ -113,6 +113,9 @@ static void app_send_status(uint8_t code);
 #define MSG_BT_HANDOFF 0x0A
 #define MSG_AUDIO_RENDER 0x0B
 #define MSG_AUDIO_CONTROL 0x0C
+#define MSG_AUDIO_INPUT 0x0D   /* app → services, one encoded mic packet */
+#define STREAM_OUTPUT_KEY_INFO "DataStream-Output-Encryption-Key"
+#define STREAM_INPUT_KEY_INFO  "DataStream-Input-Encryption-Key"
 
 #define AUDIO_CONTROL_PAUSE  0
 #define AUDIO_CONTROL_RESUME 1
@@ -1126,6 +1129,8 @@ static void handle_info(int sock, const HTTPReq *r) {
          * receiver contracts are implemented. Preserve the SDK's insertion
          * order.
          */
+        /* Opus only, even on iOS 8 which can't decode it: offering PCM
+         * here makes the phone set up no audio streams at all. */
         const uint64_t opus16 = 0x10000000ULL;
         const uint64_t opus24 = 0x20000000ULL;
         const uint64_t opus48 = 0x40000000ULL;
@@ -3098,6 +3103,16 @@ typedef struct {
     uint64_t forwardedFrames;   /* sent to the app since the last flush */
     uint64_t playedNanos;       /* playing time before the current run */
     uint64_t playingSinceNanos; /* 0 while paused */
+    /* Mic uplink (Siri, calls): the app's packets, sealed and sent to the
+     * phone's dataPort from SETUP. Under g_audio_control_lock. */
+    bool micEnabled;
+    struct sockaddr_storage micPeer;
+    socklen_t micPeerLength;
+    uint8_t micKey[32];
+    uint16_t micSequence;
+    uint32_t micTimestamp;
+    uint64_t micNonce;
+    uint64_t micPackets;
 } carplay_audio_stream_t;
 
 typedef struct {
@@ -3158,11 +3173,12 @@ static double audio_sample_rate(uint64_t formatMask) {
 }
 
 static void app_send_audio_config(carplay_audio_stream_t *stream) {
-    uint8_t payload[20] = {0};
+    uint8_t payload[21] = {0};
     memcpy(payload, &stream->type, 4);
     memcpy(payload + 4, &stream->formatMask, 8);
     memcpy(payload + 12, &stream->framesPerPacket, 4);
     memcpy(payload + 16, &stream->latencyMs, 4);
+    payload[20] = stream->micEnabled; /* 1: the app should start the mic */
     app_send_msg(MSG_AUDIO_CONFIG, payload, sizeof(payload));
 }
 
@@ -3379,6 +3395,56 @@ static void audio_process_rtp_packet(carplay_audio_stream_t *stream,
     }
 }
 
+#define MIC_MAX_PAYLOAD 1400 /* stays inside one Wi-Fi frame */
+
+/* Seals one mic packet the way the phone seals its own (see above): clear
+ * RTP header with the stream type as payload type and SSRC 0, then
+ * ChaCha20-Poly1305 with timestamp+SSRC as AAD, the tag, and the 8-byte
+ * little-endian nonce counter. Matches the altima-headunit uplink. */
+static void audio_send_mic_packet(carplay_audio_stream_t *stream,
+                                  uint32_t frames, const uint8_t *body,
+                                  size_t length) {
+    if (!stream || !body || length == 0 || length > MIC_MAX_PAYLOAD) return;
+    uint8_t packet[12 + MIC_MAX_PAYLOAD + 16 + 8];
+    pthread_mutex_lock(&g_audio_control_lock);
+    if (!stream->micEnabled || stream->dataFd < 0) {
+        pthread_mutex_unlock(&g_audio_control_lock);
+        return;
+    }
+    uint16_t sequence = htons(stream->micSequence++);
+    uint32_t timestamp = htonl(stream->micTimestamp);
+    stream->micTimestamp += frames;
+    uint64_t counter = stream->micNonce++;
+    uint64_t sent = ++stream->micPackets;
+
+    memset(packet, 0, 12);
+    packet[0] = 0x80;
+    packet[1] = (uint8_t)(stream->type & 0x7f);
+    memcpy(packet + 2, &sequence, 2);
+    memcpy(packet + 4, &timestamp, 4);
+    uint8_t nonce[12] = {0};
+    for (int i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)(counter >> (8 * i));
+    crypto_aead_ctx crypto;
+    crypto_aead_init_ietf(&crypto, stream->micKey, nonce);
+    crypto_aead_write(&crypto, packet + 12, packet + 12 + length,
+                      packet + 4, 8, body, length);
+    crypto_wipe(&crypto, sizeof(crypto));
+    memcpy(packet + 12 + length + 16, nonce + 4, 8);
+    ssize_t result = sendto(stream->dataFd, packet, 12 + length + 24, 0,
+                            (struct sockaddr *)&stream->micPeer,
+                            stream->micPeerLength);
+    int sendErrno = errno;
+    pthread_mutex_unlock(&g_audio_control_lock);
+
+    if (result < 0 && (sent <= 3 || (sent % 250) == 0))
+        printf("[MIC] stream=%u send #%llu failed: %s\n", stream->type,
+               (unsigned long long)sent, strerror(sendErrno));
+    else if (sent <= 3 || (sent % 250) == 0)
+        printf("[MIC] stream=%u packet #%llu seq=%u frames=%u bytes=%zu\n",
+               stream->type, (unsigned long long)sent, ntohs(sequence),
+               frames, length);
+}
+
 static void audio_receiver_func(void *arg) {
     carplay_audio_receiver_context_t *context = arg;
     carplay_audio_stream_t *stream = context->stream;
@@ -3491,6 +3557,13 @@ static void stop_audio_receiver(carplay_audio_stream_t *stream,
     uint64_t oldGeneration = stream->generation;
     __sync_add_and_fetch(&stream->generation, 1);
     stream->running = 0;
+    /* audio_send_mic_packet only touches dataFd under this lock. */
+    pthread_mutex_lock(&g_audio_control_lock);
+    if (stream->micEnabled)
+        printf("[MIC] stream=%u stopped after %llu packets\n", stream->type,
+               (unsigned long long)stream->micPackets);
+    stream->micEnabled = false;
+    pthread_mutex_unlock(&g_audio_control_lock);
 
     int dataFd = stream->dataFd;
     int controlFd = stream->controlFd;
@@ -3988,6 +4061,17 @@ static void touch_reader_func(void *arg) {
                            (unsigned long long)rawNanos);
                 }
             }
+        } else if (type == MSG_AUDIO_INPUT && len > 8 &&
+                   len <= 8 + MIC_MAX_PAYLOAD) {
+            /* streamType(4) frames(4) then one encoded mic packet. */
+            uint8_t payload[8 + MIC_MAX_PAYLOAD];
+            if (!tcp_read_exact(fd, payload, len)) break;
+            uint32_t streamType = 0;
+            uint32_t frames = 0;
+            memcpy(&streamType, payload, 4);
+            memcpy(&frames, payload + 4, 4);
+            audio_send_mic_packet(audio_stream_for_type(streamType), frames,
+                                  payload + 8, len - 8);
         } else {
             /* Skip unknown message type — read and discard payload */
             if (len > 0 && len < 65536) {
@@ -4678,7 +4762,9 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
                         printf("[AP] Screen streamConnectionID: %llu\n", g_screen_conn_id);
 
                         /* Derive ChaCha20-Poly1305 key via pair context */
-                        if (pair_derive_stream_key(g_pair, g_screen_conn_id, g_screen_key) == 0) {
+                        if (pair_derive_stream_key(g_pair, g_screen_conn_id,
+                                                   STREAM_OUTPUT_KEY_INFO,
+                                                   g_screen_key) == 0) {
                             g_screen_key_valid = true;
                             printf("[AP] Screen decryption key ready\n");
                         }
@@ -4768,6 +4854,7 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
                         } else if (audio->connectionID &&
                                    pair_derive_stream_key(
                                        g_pair, audio->connectionID,
+                                       STREAM_OUTPUT_KEY_INFO,
                                        audio->key) == 0) {
                             audio->keyValid = true;
                             printf("[AUDIO] stream=%d key derived from "
@@ -4790,6 +4877,39 @@ static void handle_rtsp_setup(int sock, const HTTPReq *r) {
                                stream[@"audioFormatIndex"]
                                    ? [stream[@"audioFormatIndex"] stringValue].UTF8String
                                    : "-");
+
+                        /* Siri and calls want the car's mic: the phone
+                         * says input=1 and names its own dataPort to send
+                         * it to, sealed with the Input key. */
+                        NSNumber *micPort = stream[@"dataPort"];
+                        bool wantsMic = type == 100 &&
+                            ([stream[@"input"] boolValue] ||
+                             [audioTypeStr isEqual:@"telephony"] ||
+                             [audioTypeStr isEqual:@"speechRecognition"]);
+                        if (wantsMic && micPort.unsignedIntValue > 0 &&
+                            micPort.unsignedIntValue <= UINT16_MAX &&
+                            audio->connectionID &&
+                            pair_derive_stream_key(g_pair, audio->connectionID,
+                                                   STREAM_INPUT_KEY_INFO,
+                                                   audio->micKey) == 0 &&
+                            build_peer_sockaddr(
+                                g_iphone_ip, micPort.unsignedShortValue,
+                                socket_bound_family(dataFd),
+                                &audio->micPeer, &audio->micPeerLength,
+                                NULL, 0)) {
+                            pthread_mutex_lock(&g_audio_control_lock);
+                            audio->micSequence = 0;
+                            audio->micTimestamp = 0;
+                            audio->micNonce = 0;
+                            audio->micPackets = 0;
+                            audio->micEnabled = true;
+                            pthread_mutex_unlock(&g_audio_control_lock);
+                        }
+                        if (wantsMic)
+                            printf("[MIC] stream=%d %s -> %s port %u\n", type,
+                                   audio->micEnabled ? "uplink ready"
+                                                     : "uplink FAILED",
+                                   g_iphone_ip, micPort.unsignedIntValue);
                         if (audio->connectionID)
                             rs[@"streamConnectionID"] =
                                 @(audio->connectionID);

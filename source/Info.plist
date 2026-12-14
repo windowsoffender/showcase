@@ -111,6 +111,10 @@
         <string>sileo</string>
     </array>
 
+    <!-- Siri and calls in CarPlay record from this mic -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>So Siri and calls in CarPlay can hear you</string>
+
     <!-- Keep the app awake while video plays -->
     <key>UIBackgroundModes</key>
     <array>

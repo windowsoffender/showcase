@@ -1012,20 +1012,22 @@ int pair_derive_event_keys(pair_ctx_t *ctx, uint8_t readKey[32], uint8_t writeKe
     return 0;
 }
 
-int pair_derive_stream_key(pair_ctx_t *ctx, uint64_t streamConnectionID, uint8_t outKey[32]) {
+int pair_derive_stream_key(pair_ctx_t *ctx, uint64_t streamConnectionID,
+                           const char *info, uint8_t outKey[32]) {
     if (!ctx || ctx->verify_state != 4) {
         printf("[PAIR] ERROR: pair-verify not complete, cannot derive stream key\n");
         return -1;
     }
     /* Salt = "DataStream-Salt" + decimal streamConnectionID
-     * Info = "DataStream-Output-Encryption-Key" (Output from iPhone = what we receive)
+     * Info = "DataStream-Output-Encryption-Key" for what the iPhone sends us,
+     * "DataStream-Input-Encryption-Key" for what we send it (the mic).
      * Reference: _GetStreamSecurityKeys in AirPlayReceiverSession.c */
     char saltBuf[64];
     int saltLen = snprintf(saltBuf, sizeof(saltBuf), "DataStream-Salt%llu",
                            (unsigned long long)streamConnectionID);
     hkdf_sha512(ctx->verify_shared, 32,
                 (const unsigned char *)saltBuf, saltLen,
-                (const unsigned char *)"DataStream-Output-Encryption-Key", 32,
+                (const unsigned char *)info, strlen(info),
                 outKey, 32);
     printf("[PAIR] Stream key (connID=%llu): ", (unsigned long long)streamConnectionID);
     for (int i = 0; i < 32; i++) printf("%02x", outKey[i]);
